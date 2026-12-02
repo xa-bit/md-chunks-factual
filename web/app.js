@@ -28,9 +28,27 @@ async function api(pathname, body, method) {
   return data;
 }
 
+const pad2 = (n) => String(n).padStart(2, "0");
+/** 本地时间 HH:MM:SS（日志用；处理服务与浏览器同机，时区一致） */
+function timeNow(d = new Date()) {
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+/** 秒数 → 人读耗时（<60s 用 12.3s，否则 xm ys） */
+function durationText(ms) {
+  const sec = Math.max(0, ms) / 1000;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  return `${m}m${pad2(s)}s`;
+}
+
 function addLog(kind, title, detail) {
   const list = $("process-log");
   const li = document.createElement("li");
+  const time = document.createElement("span");
+  time.className = "log-time";
+  time.textContent = timeNow();
+  time.title = "日志时间（本地时区）";
   const status = document.createElement("span");
   status.className = "status " + (kind || "");
   status.textContent = kind === "ok" ? "✔ 成功" : kind === "fail" ? "✗ 失败" : kind === "pending" ? "○ 处理中" : "·";
@@ -43,9 +61,10 @@ function addLog(kind, title, detail) {
   if (detail) {
     const d = document.createElement("div");
     d.className = "dl-detail";
-    d.textContent = detail;
+    d.textContent = detail; // 多行日志（每行自带服务端时间戳）按原样换行显示
     main.appendChild(d);
   }
+  li.appendChild(time);
   li.appendChild(status);
   li.appendChild(main);
   list.appendChild(li);
@@ -529,6 +548,7 @@ $("pause-btn").addEventListener("click", async () => {
 // 队列状态跨暂停/继续保留；点「开始处理」时重置
 let queueItems = [];
 let queueIndex = 0;
+let queueStartedAt = 0; // 队列开始时间（计算总用时 / 判断是否仍在队列中）
 let queueSettings = null;
 let queueStats = { ok: 0, fail: 0 };
 
@@ -558,7 +578,8 @@ async function runQueue() {
     if (stopRequested) break;
     const e = queueItems[queueIndex];
     $("process-summary").textContent = `处理中 ${queueIndex + 1}/${queueItems.length}：${e.stem}`;
-    addLog("pending", `(${queueIndex + 1}/${queueItems.length}) ${e.stem}`, "");
+    addLog("pending", `(${queueIndex + 1}/${queueItems.length}) ${e.stem}`, "已开始处理…");
+    const itemStarted = Date.now();
     try {
       const r = await api("/api/process", {
         inputPath: e.inputPath,
@@ -566,19 +587,20 @@ async function runQueue() {
         force: queueSettings.force,
       });
       if (r.skipped) {
-        addLog("", e.stem, r.reason);
+        addLog("", `${e.stem}（跳过）`, `${r.reason}（用时 ${durationText(Date.now() - itemStarted)}）`);
       } else {
         queueStats.ok++;
-        addLog("ok", e.stem, (r.logs || []).join(" | "));
+        const body = (r.logs || []).join("\n");
+        addLog("ok", `${e.stem}（完成）`, `${body}${body ? "\n" : ""}—— 本项用时 ${durationText(Date.now() - itemStarted)}`);
       }
     } catch (err) {
       if (paused) {
         // 暂停中止导致本条未完成：不计失败，继续时重做本条
-        addLog("", e.stem, `暂停中断（继续时重做本条）：${err.message}`);
+        addLog("", `${e.stem}（暂停）`, `暂停中断（继续时重做本条）：${err.message}（已用 ${durationText(Date.now() - itemStarted)}）`);
         continue;
       }
       queueStats.fail++;
-      addLog("fail", e.stem, err.message);
+      addLog("fail", `${e.stem}（失败）`, `${err.message}\n—— 本项用时 ${durationText(Date.now() - itemStarted)}`);
     }
     queueIndex++;
     if (interval && queueIndex < queueItems.length && !stopRequested && !paused) {
@@ -589,10 +611,11 @@ async function runQueue() {
   paused = false;
   $("pause-btn").classList.add("hidden");
   $("pause-btn").textContent = "暂停";
-  $("process-summary").textContent = `完成：成功 ${queueStats.ok}，失败 ${queueStats.fail}${stopRequested ? "（已停止）" : ""}${
+  const totalMs = queueStartedAt ? Date.now() - queueStartedAt : 0;
+  $("process-summary").textContent = `完成（${timeNow()}）：成功 ${queueStats.ok}，失败 ${queueStats.fail}${stopRequested ? "（已停止）" : ""}${
     queueIndex < queueItems.length ? `，未处理 ${queueItems.length - queueIndex} 项` : ""
-  }`;
-  addLog("", "队列结束", `成功 ${queueStats.ok}，失败 ${queueStats.fail}`);
+  }，总用时 ${durationText(totalMs)}`;
+  addLog(stopRequested ? "" : "ok", "队列结束", `成功 ${queueStats.ok}，失败 ${queueStats.fail}，总用时 ${durationText(totalMs)}`);
   updateProcessBtn();
   $("stop-btn").classList.add("hidden");
   doScan(true).catch(() => {});
@@ -612,6 +635,8 @@ $("process-btn").addEventListener("click", async () => {
   $("process-btn").disabled = true;
   $("pause-btn").classList.remove("hidden");
   $("stop-btn").classList.remove("hidden");
+  queueStartedAt = Date.now();
+  addLog("", "队列开始", `共 ${queueItems.length} 项，逐文件串行${queueSettings.intervalSec ? `，间隔 ${queueSettings.intervalSec}s` : ""}`);
   await runQueue();
 });
 

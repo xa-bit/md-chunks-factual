@@ -51,6 +51,14 @@ function buildUnits(lines, heads, startLine, endLine, unitLevel, chapterLevel) {
     if (!text) return [];
     return [{ start: startLine, end: endLine, text, heading: null, level: 0, path: [], dangling: false }];
   }
+  // 起始行不是标题（前置正文，如无标题的 Introduction 段落）：先形成一个引导单元，避免丢字
+  const firstHeadLine = heads[unitHeads[0]].line;
+  if (firstHeadLine > startLine) {
+    const preText = sliceText(lines, startLine, firstHeadLine - 1).trim();
+    if (preText) {
+      units.push({ start: startLine, end: firstHeadLine - 1, text: preText, heading: null, level: 0, path: [], dangling: false });
+    }
+  }
   for (let k = 0; k < unitHeads.length; k++) {
     const idx = unitHeads[k];
     const h = heads[idx];
@@ -181,12 +189,40 @@ function packUnits(units, min, max, chapterTitle, carryText) {
  * 主入口：把正文（已剔除资源）切成章感知的块。
  * @returns {{chunks:Array, chapters:Array, carry:string}}
  */
+function chapterKeyOf(title) {
+  let m = /^(\d{1,2})(?:\.\d+)*[.)]?\s+\S/.exec(title);
+  if (m) return { key: String(Number(m[1])), appendix: false };
+  m = /^Appendix\s+([A-Z]|\d+)/i.exec(title);
+  if (m) return { key: m[1].toUpperCase(), appendix: true };
+  m = /^([A-Z])\d+(?:\.\d+)*[.)]?\s+\S/.exec(title);
+  if (m) return { key: m[1].toUpperCase(), appendix: true };
+  return null;
+}
+
+/** 章标题映射：正文缺章标题时（md-clean 变体常见）用目录里的编号→标题补全元数据 */
+function tocTitleMap(doc) {
+  const map = new Map();
+  for (const c of doc.tocChapters || []) if (c && c.key && c.title) map.set(String(c.key), c.title);
+  return map;
+}
+
+/**
+ * 主入口：把正文（已剔除资源）切成章感知的块。
+ * 三种章识别模式：
+ * 1) headings：顶层标题本身是章（"## 1. Introduction" / "## Appendix A"）；
+ * 2) numbering：正文缺章标题、只有编号小节（"### 1.1 …"）时，按小节编号的顶层数字归章，
+ *    章标题取自目录（TOC）映射；块正文不插入任何合成标题；
+ * 3) fallback：以上都不成立时，最浅一级标题各自成章。
+ * @returns {{chunks:Array, chapters:Array, carry:string}}
+ */
 function segmentChapters(doc, settings, { log = () => {} } = {}) {
   const min = Math.max(1, Number(settings.taskConfig.textSplitMinLength) || 1500);
   const max = Math.max(min, Number(settings.taskConfig.textSplitMaxLength) || 2500);
   const lines = doc.bodyLines.map((l) => l.text);
   const origs = doc.bodyLines.map((l) => l.orig);
-  const heads = scanHeadings(lines);
+  // 水印/校样标记不是结构标题：忽略后其内容自然并入上一节
+  const WATERMARK_RE = /^(draft|confidential|preview|uncorrected proof|proof|manuscript)$/i;
+  const heads = scanHeadings(lines).filter((h) => !WATERMARK_RE.test(h.title.trim()));
 
   if (!heads.length) {
     const text = lines.join("\n").trim();
@@ -208,62 +244,153 @@ function segmentChapters(doc, settings, { log = () => {} } = {}) {
     };
   }
 
-  // 章层级：最浅一级；该级中带编号/Chapter/Appendix 的视为章标题
   const topLevel = Math.min(...heads.map((h) => h.level));
-  let chapterHeads = heads.filter((h) => h.level === topLevel && isChapterTitle(h.title));
-  if (!chapterHeads.length) chapterHeads = heads.filter((h) => h.level === topLevel);
-  if (!chapterHeads.length) chapterHeads = [heads[0]];
-  const chapterLevel = topLevel;
+  const topHeads = heads.filter((h) => h.level === topLevel);
+  const titledChapters = topHeads.filter((h) => isChapterTitle(h.title));
+  const numberedTop = topHeads.filter((h) => chapterKeyOf(h.title)).length;
+  const tMap = tocTitleMap(doc);
+  const specs = [];
+  let mode = "fallback";
+
+  // 模式判定：顶层标题本身是章 → headings；顶层只有编号小节 → numbering；否则每个顶层标题成章
+  const majorityChapters = titledChapters.length >= 2 && titledChapters.length >= Math.ceil(topHeads.length * 0.6);
+  const majorityNumbered = numberedTop >= 2 && numberedTop >= Math.ceil(topHeads.length * 0.6);
+  if (majorityChapters) {
+    mode = "headings";
+    const startLine = titledChapters[0].line;
+    if (startLine > 0) {
+      const frontLevel = Math.min(...heads.filter((h) => h.line < startLine).map((h) => h.level), topLevel);
+      specs.push({ title: "", level: topLevel, startLine: 0, endLine: startLine - 1, unitLevel: frontLevel, hasHeading: false });
+    }
+    for (let ci = 0; ci < titledChapters.length; ci++) {
+      const ch = titledChapters[ci];
+      const endLine = ci + 1 < titledChapters.length ? titledChapters[ci + 1].line - 1 : lines.length - 1;
+      const childHeads = heads.filter((h) => h.line > ch.line && h.line <= endLine && h.level > topLevel);
+      const unitLevel = childHeads.length ? Math.min(...childHeads.map((h) => h.level)) : null;
+      specs.push({ title: ch.title, level: ch.level, startLine: ch.line, endLine, unitLevel, hasHeading: true, appendix: APPENDIX_RE.test(ch.title) });
+    }
+  } else {
+    // 编号分组：按顶层编号（1.. / A1.. / Appendix A）归章
+    const keys = topHeads.map((h) => chapterKeyOf(h.title)).filter(Boolean);
+    const distinct = new Set(keys.map((k) => k.key));
+    if (majorityNumbered && distinct.size >= 2) {
+      mode = "numbering";
+      const groups = [];
+      let cur = null;
+      for (const h of topHeads) {
+        const ck = chapterKeyOf(h.title);
+        if (ck) {
+          if (!cur || cur.key !== ck.key) {
+            cur = { key: ck.key, appendix: ck.appendix, heads: [h] };
+            groups.push(cur);
+          } else {
+            cur.heads.push(h);
+          }
+        } else if (cur) {
+          cur.heads.push(h); // 无编号小节归入当前章
+        }
+      }
+      // 正文起点到第一章之间若还有正文（如 Introduction 段落），并入第一章开头
+      const firstGroupLine = groups[0].heads[0].line;
+      if (firstGroupLine > 0) {
+        const frontText = sliceText(lines, 0, firstGroupLine - 1).trim();
+        if (frontText) groups[0].front = { start: 0, end: firstGroupLine - 1, text: frontText };
+      }
+      for (let gi = 0; gi < groups.length; gi++) {
+        const g = groups[gi];
+        const startLine = g.heads[0].line;
+        const endLine = gi + 1 < groups.length ? groups[gi + 1].heads[0].line - 1 : lines.length - 1;
+        const title = tMap.get(g.key) || (g.appendix ? `Appendix ${g.key}` : `Chapter ${g.key}`);
+        specs.push({ title, level: topLevel, startLine, endLine, unitLevel: topLevel, hasHeading: false, appendix: g.appendix, front: g.front });
+      }
+    } else {
+      // fallback：最浅一级标题各自成章（章标题未编号时，靠标题行本身定位边界）
+      mode = "fallback";
+      const firstChLine = topHeads[0].line;
+      if (firstChLine > 0) {
+        const frontHeads = heads.filter((h) => h.line < firstChLine);
+        const frontLevel = frontHeads.length ? Math.min(...frontHeads.map((h) => h.level)) : topLevel;
+        let frontTitle = "";
+        const fk = frontHeads.length ? chapterKeyOf(frontHeads[0].title) : null;
+        if (fk && tMap.get(fk.key)) frontTitle = tMap.get(fk.key);
+        specs.push({ title: frontTitle, level: frontLevel, startLine: 0, endLine: firstChLine - 1, unitLevel: frontLevel, hasHeading: false });
+      }
+      // 连续同编号的小节（如附录 A1/A2/A3/A4.1…）归入同一章，避免每个子条目都变成一章
+      const normTitle = (t) => String(t || "").toLowerCase().replace(/^appendix\s+[a-z0-9][.:]?\s*/, "").replace(/[^a-z0-9]+/g, "");
+      for (let ci = 0; ci < topHeads.length; ci++) {
+        const ch = topHeads[ci];
+        let ck = chapterKeyOf(ch.title);
+        let titleOverride = "";
+        // "## Analysis in Terms of Fourier Components" 后面紧跟 "## A1. …"：归入 Appendix A
+        if (!ck && ci + 1 < topHeads.length) {
+          const nk = chapterKeyOf(topHeads[ci + 1].title);
+          const cand = nk && tMap.get(nk.key);
+          if (cand && (normTitle(cand).includes(normTitle(ch.title)) || normTitle(ch.title).includes(normTitle(cand)))) {
+            ck = nk;
+            titleOverride = cand;
+          }
+        }
+        let cj = ci + 1;
+        if (ck) {
+          while (cj < topHeads.length) {
+            const nk = chapterKeyOf(topHeads[cj].title);
+            if (!nk || nk.key !== ck.key) break;
+            cj++;
+          }
+        }
+        const group = topHeads.slice(ci, cj);
+        const last = group[group.length - 1];
+        const endLine = cj < topHeads.length ? topHeads[cj].line - 1 : lines.length - 1;
+        const childHeads = heads.filter((h) => h.line > last.line && h.line <= endLine && h.level > topLevel);
+        const unitLevel = group.length > 1 ? topLevel : childHeads.length ? Math.min(...childHeads.map((h) => h.level)) : null;
+        const title = titleOverride || (ck && tMap.get(ck.key) ? tMap.get(ck.key) : ch.title);
+        specs.push({ title, level: ch.level, startLine: ch.line, endLine, unitLevel, hasHeading: true, appendix: !!ck && ck.appendix });
+        ci = cj - 1;
+      }
+    }
+  }
 
   const chunks = [];
   const chapters = [];
   let carry = "";
 
-  // 章前置区（如未编号的 Abstract）：按顶层标题切，作为独立伪章
-  const firstChapterLine = chapterHeads[0].line;
-  if (firstChapterLine > 0) {
-    const frontLevel = Math.min(...heads.filter((h) => h.line < firstChapterLine).map((h) => h.level), topLevel);
-    const frontUnits = buildUnits(lines, heads, 0, firstChapterLine - 1, frontLevel, topLevel);
-    const packed = packUnits(frontUnits, min, max, "", carry);
-    carry = packed.carry;
-    for (const c of packed.chunks) chunks.push(c);
-  }
+  for (const spec of specs) {
+    let units = buildUnits(lines, heads, spec.startLine, spec.endLine, spec.unitLevel, spec.hasHeading ? spec.level : Math.max(0, spec.level - 1));
+    if (spec.hasHeading) {
+      // 章标题跟随第一段正文：无章首正文时把标题行并入第一个单元
+      const firstUnitLine = units.length ? units[0].start : spec.endLine + 1;
+      const intro = sliceText(lines, spec.startLine + 1, firstUnitLine - 1).trim();
+      if (intro) {
+        units = [{ start: spec.startLine, end: firstUnitLine - 1, text: sliceText(lines, spec.startLine, firstUnitLine - 1).trim(), heading: null, level: 0, path: [], dangling: false }, ...units];
+      } else if (units.length) {
+        units[0] = { ...units[0], start: spec.startLine, text: sliceText(lines, spec.startLine, units[0].end).trim() };
+      } else {
+        carry = (carry ? carry + "\n\n" : "") + sliceText(lines, spec.startLine, spec.endLine).trim();
+        chapters.push({ title: spec.title, level: spec.level, appendix: !!spec.appendix, lineRange: [origs[spec.startLine], origs[spec.endLine]], lines: [], chunks: [] });
+        continue;
+      }
+    } else if (spec.front) {
+      units = [{ start: spec.front.start, end: spec.front.end, text: spec.front.text, heading: null, level: 0, path: [], dangling: false }, ...units];
+    }
 
-  for (let ci = 0; ci < chapterHeads.length; ci++) {
-    const ch = chapterHeads[ci];
-    const nextLine = ci + 1 < chapterHeads.length ? chapterHeads[ci + 1].line : lines.length;
-    const chapterEnd = nextLine - 1;
-    const childHeads = heads.filter((h) => h.line > ch.line && h.line <= chapterEnd && h.level > chapterLevel);
-    const unitLevel = childHeads.length ? Math.min(...childHeads.map((h) => h.level)) : null;
-
-    let units = buildUnits(lines, heads, ch.line, chapterEnd, unitLevel, chapterLevel);
-    // 章标题跟随第一段正文：无章首正文时把标题行并入第一个单元
-    const firstUnitLine = units.length ? units[0].start : chapterEnd + 1;
-    const intro = sliceText(lines, ch.line + 1, firstUnitLine - 1).trim();
-    if (intro) {
-      units = [{ start: ch.line, end: firstUnitLine - 1, text: sliceText(lines, ch.line, firstUnitLine - 1).trim(), heading: null, level: 0, path: [], dangling: false }, ...units];
-    } else if (units.length) {
-      units[0] = { ...units[0], start: ch.line, text: sliceText(lines, ch.line, units[0].end).trim() };
-    } else {
-      // 空章：只有标题，挂到后续内容（carry），不单独成块
-      carry = (carry ? carry + "\n\n" : "") + sliceText(lines, ch.line, chapterEnd).trim();
-      chapters.push({ title: ch.title, level: ch.level, lineRange: [origs[ch.line], origs[chapterEnd]], chunks: [] });
+    if (!units.length) {
+      chapters.push({ title: spec.title, level: spec.level, appendix: !!spec.appendix, lineRange: [origs[spec.startLine], origs[spec.endLine]], lines: [], chunks: [] });
       continue;
     }
 
-    const packed = packUnits(units, min, max, ch.title, carry);
+    const packed = packUnits(units, min, max, spec.title, carry);
     carry = packed.carry;
     const blockIndexes = [];
     for (const c of packed.chunks) {
-      c.chapterTitle = ch.title;
+      c.chapterTitle = spec.title;
       blockIndexes.push(chunks.length + 1);
       chunks.push(c);
     }
     chapters.push({
-      title: ch.title,
-      level: ch.level,
-      appendix: APPENDIX_RE.test(ch.title),
-      lineRange: [origs[ch.line], origs[Math.max(ch.line, chapterEnd)]],
+      title: spec.title,
+      level: spec.level,
+      appendix: !!spec.appendix,
+      lineRange: [origs[spec.startLine], origs[Math.max(spec.startLine, spec.endLine)]],
       sections: units.filter((u) => u.heading).map((u) => u.heading),
       chunks: blockIndexes,
     });
@@ -300,7 +427,7 @@ function segmentChapters(doc, settings, { log = () => {} } = {}) {
     };
   });
 
-  // 去掉纯标题块（极端兜底）：没有正文的块并到相邻块
+  // 去掉纯标题块（极端兜底）：标题并到相邻正文块
   const cleaned = [];
   let pendingHead = "";
   for (const r of rows) {
@@ -324,24 +451,25 @@ function segmentChapters(doc, settings, { log = () => {} } = {}) {
       cleaned.push({ ...rows[0], content: pendingHead, charLen: pendingHead.length });
     }
   }
+
   // 块尾若是标题行（例如 Part 切分点正好落在小标题前），把标题移到下一块开头
   for (let i = 0; i < cleaned.length - 1; i++) {
-    const lines = cleaned[i].content.split("\n");
+    const ls = cleaned[i].content.split("\n");
     const moved = [];
-    while (lines.length) {
-      const t = lines[lines.length - 1].trim();
+    while (ls.length) {
+      const t = ls[ls.length - 1].trim();
       if (!t) {
-        moved.unshift(lines.pop());
+        moved.unshift(ls.pop());
         continue;
       }
       if (/^#{1,6}\s+/.test(t)) {
-        moved.unshift(lines.pop());
+        moved.unshift(ls.pop());
         continue;
       }
       break;
     }
     if (!moved.length) continue;
-    const rest = lines.join("\n").trim();
+    const rest = ls.join("\n").trim();
     if (!rest) continue;
     cleaned[i].content = rest;
     cleaned[i].charLen = rest.length;
@@ -349,8 +477,8 @@ function segmentChapters(doc, settings, { log = () => {} } = {}) {
     cleaned[i + 1].charLen = cleaned[i + 1].content.length;
   }
   cleaned.forEach((r, i) => (r.index = i + 1));
-  log(`章节优先切分：${cleaned.length} 块（${chapters.length} 章/附录；min ${min} / max ${max}）`);
-  return { chunks: cleaned, chapters };
+  log(`章节优先切分：${cleaned.length} 块（${chapters.length} 章/附录；模式 ${mode}；min ${min} / max ${max}）`);
+  return { chunks: cleaned, chapters, mode };
 }
 
 module.exports = { segmentChapters };

@@ -67,6 +67,8 @@ body {
 .dl-main { flex: 1; min-width: 0; }
 .dl-title { word-break: break-all; }
 .dl-detail { color: var(--muted); font-size: 13px; word-break: break-all; }
+.process-log .dl-detail { white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; line-height: 1.55; }
+.log-time { flex-shrink: 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; min-width: 62px; }
 .process-log { max-height: 340px; }
 
 input[type="text"] { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; font-size: 14px; background: #fff; color: var(--text); }

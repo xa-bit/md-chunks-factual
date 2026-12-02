@@ -252,9 +252,11 @@ async function handleApi(req, res, pathname, body) {
     busy = true;
     current = { stopped: false, abort: new AbortController() };
     const logs = [];
+    const stamp = () => new Date().toTimeString().slice(0, 8);
     const log = (line) => {
-      logs.push(String(line).slice(0, 500));
-      console.log("  [md-chunks-factual] " + line);
+      const text = `[${stamp()}] ${line}`; // 每条进度日志带本地时间，便于判断任务在排队还是已完成
+      logs.push(text.slice(0, 560));
+      console.log("  [md-chunks-factual] " + text);
     };
     try {
       const result = await processDocument({

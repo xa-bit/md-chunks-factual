@@ -155,6 +155,34 @@ function parseSymbolTables(resources) {
         addSymbol(symCell, defCell, meta);
       }
     }
+    // HTML 表格（部分 md-clean 版本把符号表输出成 <table><tr><td>符号</td><td>定义</td>）
+    lines.forEach((line, idx) => {
+      if (!/<t[dh][^>]*>/i.test(line)) return;
+      const cells = [...line.matchAll(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi)].map((m) => m[1].replace(/<[^>]+>/g, "").trim());
+      if (cells.length < 2) return;
+      const meta = { resourceId: res.id, heading: res.heading, lineRange: res.lineRange, tableRow: res.lineRange[0] + idx, rawRow: line.trim() };
+      if (!cells[0]) return;
+      if (!isSymbolLike(cells[0])) {
+        unresolved.push({ ...meta, kind: "definition-in-symbol-cell", status: "incomplete", candidateDefinition: cells.filter(Boolean).join(" | "), reason: "HTML table first cell looks like a definition" });
+        return;
+      }
+      addSymbol(cells[0], cells.slice(1).filter(Boolean).join(" | "), meta);
+    });
+
+    // 纯文本定义行（部分版本无表格：`F (1) frictional force…` / `$D_{\mathrm{A}}$ dissipation rate…`）
+    if (res.kind === "symbols") {
+      const plainRe = /^\s*(\$[^$]+\$|[A-Z][A-Z0-9]{0,7}|[A-Z]|[a-z])\s{1,}(\(.*|[a-z].*)$/;
+      lines.forEach((line, idx) => {
+        const t = line.trim();
+        if (!t || /^[|<$#]/.test(t)) return;
+        const m = plainRe.exec(t);
+        if (!m) return;
+        const def = m[2].trim();
+        if (def.length < 3 || !/[a-z(]/.test(def)) return;
+        addSymbol(m[1], def, { resourceId: res.id, heading: res.heading, lineRange: res.lineRange, tableRow: res.lineRange[0] + idx, rawRow: t });
+      });
+    }
+
     // 定义列表（Example of Nomenclature 之类：`$符号$ 定义`）
     if (res.kind === "nomenclature") {
       lines.forEach((line, idx) => {
