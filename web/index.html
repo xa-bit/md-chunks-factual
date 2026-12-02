@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>md-chunks · 文献 Markdown 分块器</title>
+  <!-- KaTeX 样式必须加载，否则公式只会输出无样式的 MathML+HTML 双份内容（显示为乱码/重复） -->
+  <link rel="stylesheet" href="vendor/katex/katex.min.css" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="app-header">
+    <h1>🧩 md-chunks</h1>
+    <p class="subtitle">文献 Markdown → 文本块：md-clean 清洗产物按文献类型分流切分（角色化 + 引用回溯），分块产物供 chunks-q 项目分配 GA 并生成问题</p>
+    <details id="about-panel" class="about-panel" open>
+      <summary>项目结构与运行流程（每次启动自动扫描）</summary>
+      <div id="about-body" class="about-body">加载中…</div>
+    </details>
+  </header>
+
+  <main class="container">
+    <!-- 处理入口 -->
+    <section class="card">
+      <h2>任务</h2>
+      <div class="scope-bar">
+        <label class="radio-field"><input type="radio" name="mode" value="folder" checked /> 文件夹扫盘（期刊/卷/文献）</label>
+        <label class="radio-field"><input type="radio" name="mode" value="files" /> 指定 md 文件（可多个）</label>
+      </div>
+
+      <div id="folder-box">
+        <div class="settings-grid">
+          <label class="field">
+            <span>文献库根目录（期刊/卷/文献，文献目录内含 md-clean 产物）</span>
+            <div class="field-row">
+              <input type="text" id="scan-root" placeholder="/mnt/d/papers" style="width: 420px" />
+              <button id="scan-root-pick" class="secondary mini" type="button">选择…</button>
+            </div>
+          </label>
+        </div>
+        <p class="hint">次级扫描约定：指定文件夹后递归检索，凡某文件夹下<strong>同时</strong>存在 <code>&lt;stem&gt;-chunks.md</code> 与 <code>&lt;stem&gt;-chunks.jsonl</code>，即把该 jsonl 加入任务队列（用当前切分长度重新划分），<strong>该文件夹默认为输出保存文件夹</strong>（原地更新）。</p>
+        <div class="download-bar">
+          <button id="scan-btn" class="secondary">扫描文献库</button>
+          <button id="open-dir-btn" class="secondary" disabled>打开目录</button>
+          <span id="scan-summary" class="summary"></span>
+        </div>
+      </div>
+
+      <div id="files-box" class="hidden">
+        <span class="field-label">md 文件路径（每个输入框一个文件；填完一个点"增加路径"再加下一个）</span>
+        <div id="files-list" class="files-list"></div>
+        <div class="download-bar" style="margin-top: 8px">
+          <button id="files-add-btn" class="secondary" type="button">增加路径</button>
+        </div>
+        <div class="settings-grid">
+          <label class="field">
+            <span>输出目录</span>
+            <div class="field-row">
+              <input type="text" id="output-dir" placeholder="/mnt/d/try" style="width: 360px" />
+              <button id="output-dir-pick" class="secondary mini" type="button">选择…</button>
+            </div>
+          </label>
+        </div>
+        <div class="download-bar">
+          <button id="scan-files-btn" class="secondary">生成任务清单</button>
+          <span id="files-summary" class="summary"></span>
+        </div>
+      </div>
+
+      <div class="download-bar">
+        <button id="process-btn" class="primary" disabled>开始处理</button>
+        <button id="pause-btn" class="secondary hidden" type="button">暂停</button>
+        <button id="stop-btn" class="secondary hidden">停止</button>
+        <label class="checkbox-field"><input type="checkbox" id="force" /> 覆盖已存在分块文件</label>
+        <span id="process-summary" class="summary"></span>
+      </div>
+      <ul id="task-list" class="download-list"></ul>
+    </section>
+
+    <!-- 浏览分块 -->
+    <section class="card">
+      <h2>浏览（分块）</h2>
+      <p class="hint">查看指定 md 文献的文本块（角色 / 前提包 / 全文）；浏览的同时会在输出目录生成 <code>&lt;stem&gt;-chunks.md</code>（人读版）与 <code>&lt;stem&gt;-chunks.jsonl</code>（chunks-q 输入契约）。</p>
+      <div class="settings-grid">
+        <label class="field">
+          <span>md 文件路径（可输入，也可点"选择文件"浏览）</span>
+          <div class="field-row">
+            <input type="text" id="browse-md" placeholder="/mnt/d/try/xxx/xxx-cleaned/xxx-processed.md" style="width: 420px" />
+            <button id="browse-pick-btn" class="secondary" type="button">选择文件…</button>
+          </div>
+        </label>
+        <label class="field">
+          <span>输出目录（产物写入 &lt;该目录&gt;/&lt;stem&gt;-chunks/；留空 = md 同级 &lt;stem&gt;-chunks/）</span>
+          <input type="text" id="browse-outdir" placeholder="/mnt/d/try" style="width: 300px" />
+        </label>
+      </div>
+      <div class="download-bar">
+        <button id="browse-btn" class="primary">浏览</button>
+        <label class="checkbox-field"><input type="checkbox" id="browse-render-math" checked /> 渲染 LaTeX 公式</label>
+        <button id="browse-open-btn" class="secondary hidden">打开浏览文件所在目录</button>
+        <span id="browse-summary" class="summary"></span>
+      </div>
+      <div id="logic-tree" class="logic-tree hidden"></div>
+      <div id="browse-layout" class="browse-layout hidden">
+        <ul id="chunk-list" class="chunk-list"></ul>
+        <div id="chunk-detail" class="chunk-detail"></div>
+      </div>
+    </section>
+
+    <!-- 文件/目录选择弹窗（服务端目录浏览；输入路径 / 输出目录 / 浏览区共用） -->
+    <div id="pick-modal" class="pick-modal hidden">
+      <div class="pick-dialog">
+        <div class="pick-head">
+          <button id="pick-root-btn" class="secondary mini" type="button">回到根目录</button>
+          <input type="text" id="pick-path" placeholder="/mnt/d/try" style="flex: 1" />
+          <button id="pick-go-btn" class="secondary mini" type="button">前往</button>
+          <button id="pick-choose-btn" class="primary mini hidden" type="button">选择当前目录</button>
+          <button id="pick-close-btn" class="secondary mini" type="button">关闭</button>
+        </div>
+        <ul id="pick-list" class="pick-list"></ul>
+        <p id="pick-hint" class="hint">点击 📁 进入子目录，点击 📄 选择该文件。</p>
+      </div>
+    </div>
+
+    <!-- 设置 -->
+    <section class="card">
+      <h2>设置</h2>
+      <div class="settings-grid">
+        <label class="field">
+          <span>文献流程（本工具为 factual 教材/陈述性专版：simple 小节完整优先切分；科研文献见 md-chunks）</span>
+          <input type="text" id="set-docflow" value="factual（固定）" disabled style="width: 240px" />
+        </label>
+        <label class="field">
+          <span>切分最小长度</span>
+          <input type="text" id="set-minlen" style="width: 120px" />
+        </label>
+        <label class="field">
+          <span>切分最大长度</span>
+          <input type="text" id="set-maxlen" style="width: 120px" />
+        </label>
+        <label class="field">
+          <span>上下文 tokens（供切分长度换算参考）</span>
+          <input type="text" id="set-ctx" style="width: 140px" />
+        </label>
+        <label class="field">
+          <span>预留输出 tokens（生成问题输出+思考）</span>
+          <input type="text" id="set-outreserve" style="width: 110px" />
+        </label>
+        <label class="field">
+          <span>每 N 字符 1 问（与 chunks-q 对齐）</span>
+          <input type="text" id="set-qgl" style="width: 110px" />
+        </label>
+        <label class="field">
+          <span>字符/token（英文≈3.5，中文≈1.6）</span>
+          <input type="text" id="set-cpt" style="width: 110px" />
+        </label>
+        <label class="checkbox-field" style="margin-top: 22px"><input type="checkbox" id="set-deriv" checked /> 前提回溯（公式/章节/图表引用 → 拉回被依赖的前文片段）</label>
+        <label class="field">
+          <span>前提包上限（字符/块）</span>
+          <input type="text" id="set-deriv-max" style="width: 110px" />
+        </label>
+        <label class="field">
+          <span>仅切分前 N 块（0=全部）</span>
+          <input type="text" id="set-chunklimit" style="width: 120px" />
+        </label>
+        <label class="field">
+          <span>逐文件间隔（秒）</span>
+          <input type="text" id="set-interval" style="width: 120px" />
+        </label>
+      </div>
+
+      <div class="download-bar">
+        <button id="split-calc-btn" class="secondary">按上下文自动计算切分长度</button>
+        <span id="split-calc-out" class="summary">建议 max = min(输入约束, 输出约束)：输入 =（上下文 − 模板预留 − 输出预留）× 字符/token − 前提预留；输出 = 保证该块将生成的问题 JSON 能放进"预留输出 tokens"（每 N 字符 1 问 × ~140 tok/问）。min 保持小值（跨章合并门槛）；实际块大小仍由章节边界决定</span>
+      </div>
+
+      <h3 class="field-label">模型（全流程零 LLM（factual 切分纯本地规则），下方模型区仅为界面兼容，无需配置）</h3>
+      <div id="models-box"></div>
+
+      <div class="download-bar">
+        <span class="field-label">同步模型配置（从同目录下其他项目一键导入模型区设置）</span>
+        <select id="model-source" class="browser-select" style="min-width: 240px"><option value="">（未扫描到其他项目）</option></select>
+        <button id="model-sync-btn" class="secondary mini" type="button">同步模型配置</button>
+        <span id="model-sync-out" class="summary"></span>
+      </div>
+      <p class="hint">DeepSeek：供应商选「DeepSeek」自动填接口地址 <code>https://api.deepseek.com/v1</code>；把 API Key 填进「API Key」框后点「重新扫描」列出可用模型（<code>deepseek-chat</code> / <code>deepseek-reasoner</code>），再按需「扫描思考等级」；填完自动保存到 server/state.json。</p>
+
+      <p class="hint">模型块支持：选供应商自动填接口地址并扫描模型（OpenAI 兼容 /models）；选模型后可「扫描思考等级」（逐候选极小请求探测 reasoning_effort / thinking / enable_thinking 写法），选择后 LLM 调用自动附加该参数。</p>
+      <p class="hint">提问角度（GA pair）的定义与分配在下游 chunks-q 项目中完成：其读取 <code>-chunks.jsonl</code> 的 role 与正文后按"角色→GA 分配表 + 数学触发"为每块选定 GA，本工具不涉及。</p>
+    </section>
+
+    <!-- 日志 -->
+    <section class="card">
+      <h2>处理日志</h2>
+      <div class="download-bar">
+        <button id="clear-log-btn" class="secondary">清空日志</button>
+      </div>
+      <ul id="process-log" class="download-list process-log"></ul>
+    </section>
+  </main>
+
+  <footer class="app-footer">
+    <p>md-chunks：链路 downloader → pdf-md → md-clean → <strong>md-chunks</strong> → chunks-q → q-a；切分代码借用自 easy-dataset split-markdown。</p>
+  </footer>
+
+  <script src="vendor/katex/katex.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

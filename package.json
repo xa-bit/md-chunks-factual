@@ -1,0 +1,11 @@
+{
+  "name": "md-chunks-factual",
+  "version": "1.0.0",
+  "description": "教材/陈述性文献的 Markdown 切分器（md-chunks 的 factual 专版）：simple 模式小节完整优先切分 + 引用回溯前提包，全流程零 LLM；文件夹次级扫描成对 -chunks.md+jsonl 可原地重划分；端口 3219",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "test": "node scripts/selftest.js"
+  },
+  "license": "MIT"
+}
