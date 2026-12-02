@@ -354,6 +354,16 @@ function currentSettings() {
         enabled: $("set-deriv").checked,
         maxPremiseChars: Number($("set-deriv-max").value) || 2000,
       },
+      symbolRefsMaxPerChunk: 12,
+      semanticEnrichment: {
+        enabled: $("set-enrich").checked,
+        modelKey: "primary",
+        timeoutMs: 60000,
+        retries: 1,
+        concurrency: 2,
+        maxCalls: Number($("set-enrich-max").value) || 30,
+        cache: true,
+      },
     },
     models: collectModels(),
     pipeline: {
@@ -377,6 +387,8 @@ function applySettings(s) {
   $("set-cpt").value = s.taskConfig?.charsPerToken ?? 3.5;
   $("set-deriv").checked = s.taskConfig?.derivationContext?.enabled !== false;
   $("set-deriv-max").value = s.taskConfig?.derivationContext?.maxPremiseChars ?? 2000;
+  $("set-enrich").checked = !!s.taskConfig?.semanticEnrichment?.enabled;
+  $("set-enrich-max").value = s.taskConfig?.semanticEnrichment?.maxCalls ?? 30;
   renderModels(s.models || {});
 }
 
@@ -726,7 +738,50 @@ async function openBrowse({ inputPath, outDir }) {
     profile.docType ? ` · 类型 ${profile.docType}（科研流程）` : ""
   }（分块来源：${from}）· 下游 chunks-q 读取 -chunks.jsonl 生成问题 · 人读版：${data.chunksMdPath}`;
   renderLogicTree(data.logicTree, data.chunks);
+  renderStructure(data);
   renderChunkList();
+}
+
+/** 文档结构面板：标题 / 文档级资源 / 符号注册表 / 章节 / 语义增强日志 */
+function renderStructure(data) {
+  const box = $("browse-structure");
+  box.innerHTML = "";
+  const res = data.resources || [];
+  const chapters = data.chapters || [];
+  const reg = data.registrySummary || null;
+  const has = data.documentTitle || res.length || chapters.length || reg;
+  box.classList.toggle("hidden", !has);
+  if (!has) return;
+  const title = document.createElement("h4");
+  title.className = "ga-stats-title";
+  title.textContent = "文档结构（标题与文档级资源不进入正文切分）";
+  box.appendChild(title);
+  const p = document.createElement("p");
+  p.className = "hint";
+  p.textContent =
+    `标题：${data.documentTitle || "（未识别）"} · 章/附录 ${chapters.length} · 文档级资源 ${res.length}` +
+    (reg ? ` · 符号 ${reg.symbols} 个（多义 ${reg.ambiguousSymbols}，无符号/畸形行 ${reg.unresolvedRows}）` : "");
+  box.appendChild(p);
+  if (res.length) {
+    const ul = document.createElement("ul");
+    ul.className = "tree-list";
+    for (const r of res) {
+      const li = document.createElement("li");
+      li.className = "tree-node";
+      li.textContent = `📚 ${r.heading}（${r.kind}${r.lineRange ? ` · 行 ${r.lineRange[0]}-${r.lineRange[1]}` : ""} · ${r.status}）`;
+      ul.appendChild(li);
+    }
+    box.appendChild(ul);
+  }
+  if (data.enrichment && data.enrichment.enabled) {
+    const logs = data.enrichment.logs || [];
+    const el = document.createElement("p");
+    el.className = "hint";
+    el.textContent =
+      `语义增强：模型调用 ${data.enrichment.calls || 0} 次，缓存命中 ${data.enrichment.cacheHits || 0}，失败 ${data.enrichment.errors || 0}` +
+      (logs.length ? ` · 最近：${logs.slice(-2).map((l) => l.error || `${l.symbol || ""} ${l.decision || ""}`).join("；")}` : "");
+    box.appendChild(el);
+  }
 }
 
 /** 思路树：展示当前文献的切分逻辑（流程分流 / 角色聚合 / 双轨 GA 分配） */
@@ -836,6 +891,8 @@ function renderChunkList() {
     const badges = [];
     if (c.role && c.role !== "other" && ROLE_BADGE[c.role]) badges.push(ROLE_BADGE[c.role]);
     if (c.premise) badges.push(`前提 ${(c.premiseRefs || []).length} 条`);
+    if ((c.symbolRefs || []).length) badges.push(`符号 ${c.symbolRefs.length} 条`);
+    if ((c.unresolvedRefs || []).length) badges.push(`未解析 ${c.unresolvedRefs.length} 条`);
     meta.textContent = `${c.charLen} 字符${badges.length ? " · " + badges.join(" · ") : ""}`;
     li.appendChild(head);
     li.appendChild(meta);
@@ -858,7 +915,8 @@ function showChunk(index) {
   h.textContent = chunkTitle(c);
   const meta = document.createElement("p");
   meta.className = "hint";
-  meta.textContent = `${c.charLen} 字符${c.skipGen ? " · 不生成问题（保留为引用回溯目标）" : ""}`;
+  const path = [...(c.chapterPath || []), ...(c.sectionPath || [])].filter(Boolean).join(" > ");
+  meta.textContent = `${c.charLen} 字符${c.skipGen ? " · 不生成问题（保留为引用回溯目标）" : ""}${path ? ` · ${path}` : ""}${c.sourceRange ? ` · 原文行 ${c.sourceRange.startLine}-${c.sourceRange.endLine}` : ""}`;
   detail.appendChild(h);
   detail.appendChild(meta);
 
@@ -870,6 +928,43 @@ function showChunk(index) {
     sum.textContent = `前文前提引用（${(c.premiseRefs || []).length} 条 · 引用回溯自更早块，chunks-q 生成问题时注入）`;
     det.appendChild(sum);
     det.appendChild(mathPre("chunk-content", c.premise));
+    detail.appendChild(det);
+  }
+
+  // 符号引用（补充定义，独立于正文；content 本身不含这些定义）
+  if ((c.symbolRefs || []).length) {
+    const det = document.createElement("details");
+    det.className = "premise-box";
+    const sum = document.createElement("summary");
+    sum.textContent = `符号引用（${c.symbolRefs.length} 条${c.symbolRefsTruncated ? `，另有 ${c.symbolRefsTruncated} 条截断` : ""} · 仅补充定义，不修改正文）`;
+    det.appendChild(sum);
+    const ul = document.createElement("ul");
+    ul.className = "symbol-list";
+    for (const r of c.symbolRefs) {
+      const li = document.createElement("li");
+      const defs = (r.definitions || []).map((d) => d.meaning).filter(Boolean).join(" / ") || "（无定义）";
+      li.textContent = `${r.symbol} — ${defs}（${r.status}${r.occurrences ? `，×${r.occurrences}` : ""}${r.resolvedBy ? `，${r.resolvedBy}` : ""}）`;
+      ul.appendChild(li);
+    }
+    det.appendChild(ul);
+    detail.appendChild(det);
+  }
+
+  // 未解析引用：找不到真实对象时明确标注，不用正文句子冒充
+  if ((c.unresolvedRefs || []).length) {
+    const det = document.createElement("details");
+    det.className = "premise-box";
+    const sum = document.createElement("summary");
+    sum.textContent = `未解析引用（${c.unresolvedRefs.length} 条 · 目标对象未找到，未编造前提）`;
+    det.appendChild(sum);
+    const ul = document.createElement("ul");
+    ul.className = "symbol-list";
+    for (const r of c.unresolvedRefs) {
+      const li = document.createElement("li");
+      li.textContent = `${r.name || r.label} — ${r.reason || "未找到"}`;
+      ul.appendChild(li);
+    }
+    det.appendChild(ul);
     detail.appendChild(det);
   }
 

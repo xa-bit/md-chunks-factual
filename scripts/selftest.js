@@ -354,8 +354,156 @@ async function factualTests() {
   fs.rmSync(tmpDir2, { recursive: true, force: true });
 }
 
+
+// ---------------------------------------------------------------------------
+// 新增回归（A–J）：文档标题 / 文献级资源 / 符号 / 章与附录边界 / 类型化引用 / 可选 LLM
+// ---------------------------------------------------------------------------
+const { analyzeDocument } = require("../server/docpipe");
+const { enrichSymbolRefs } = require("../server/enrich");
+const FIXTURE_MD_PATH = path.join(__dirname, "..", "test", "fixtures", "physics-sample.md");
+
+function settingsFor(taskConfig = {}) {
+  return sanitizeSettings({ taskConfig: { textSplitMinLength: 300, textSplitMaxLength: 1500, ...taskConfig } });
+}
+const words = (n, tag = "alpha beta gamma delta epsilon zeta theta") => Array.from({ length: n }, (_, i) => `${tag} sentence ${i}.`).join(" ");
+const endsWithHeading = (c) => {
+  const lines = c.content.split("\n").filter((l) => l.trim());
+  return /^#{1,6}\s+/.test((lines[lines.length - 1] || "").trim());
+};
+const chapterHeadsIn = (c) => (c.content.match(/^#{1,6}\s+\d+\.\s+.*$/gm) || []).length;
+
+async function structuralTests() {
+  console.log("\n== 回归 A：文档标题 ==");
+  const A_MD = `# Physics of Climate\n\n## 1. Introduction\n\n${words(40, "The climate system exchanges energy")}\n`;
+  const A = await analyzeDocument({ body: A_MD, settings: settingsFor(), log: () => {} });
+  check("A 标题成为元数据（documentTitle）", A.documentTitle === "Physics of Climate", A.documentTitle);
+  check("A 不产生纯标题块", A.chunks.every((c) => c.content.replace(/^#{1,6}\s.*$/gm, "").trim().length > 0));
+  check("A 正文从 Introduction 开始", A.chunks[0].content.startsWith("## 1. Introduction"), A.chunks[0].content.slice(0, 40));
+
+  console.log("== 回归 B：文献级符号表 ==");
+  const B_MD = `# Test Book\n\n## List of Symbols and Definitions\n\n| Symbol | Definition |\n| --- | --- |\n| f | Coriolis parameter |\n| omega | Angular velocity |\n\n## 1. Introduction\n\nThe Coriolis force is $f$ times the velocity. ${words(30)}\n`;
+  const B = await analyzeDocument({ body: B_MD, settings: settingsFor(), log: () => {} });
+  check("B 符号表识别为文档级资源", B.resources.some((r) => r.kind === "symbols" && /List of Symbols/.test(r.heading)));
+  check("B 符号表内容不进入正文块", B.chunks.every((c) => !c.content.includes("Angular velocity")));
+  check("B 符号注册表生成", B.registry.symbols.some((s) => s.base === "f" && s.definitions.some((d) => /Coriolis/.test(d.meaning))));
+  check("B 首块含符号引用且正文不含定义", B.chunks[0].content.startsWith("## 1. Introduction") && B.chunks[0].content.includes("$f$") && !B.chunks[0].content.includes("Coriolis parameter"));
+
+  console.log("== 回归 C：符号消歧与子串误匹配 ==");
+  const C_MD = `# Book\n\n## List of Symbols and Definitions\n\n| f | (1) Coriolis parameter; (2) frequency |\n| a | absorptivity |\n\n## 1 A\n\nIn the momentum equation the Coriolis term $f v$ appears clearly. ${words(20, "momentum")}\n\n## 2 B\n\nA general $f$ appears with no local context here. ${words(20, "context")}\n\n## 3 C\n\nWe analyze data and waves only. ${words(20, "data")}\n`;
+  const C = await analyzeDocument({ body: C_MD, settings: settingsFor({ textSplitMinLength: 100, textSplitMaxLength: 5000 }), log: () => {} });
+  const cA = C.chunks.find((c) => c.content.includes("Coriolis term"));
+  const cB = C.chunks.find((c) => c.content.includes("no local context"));
+  const cC = C.chunks.find((c) => c.content.includes("data and waves"));
+  const fA = cA && cA.symbolRefs.find((r) => r.base === "f");
+  const fB = cB && cB.symbolRefs.find((r) => r.base === "f");
+  check("C 上下文明确时消歧为 Coriolis", fA && fA.status === "resolved" && /Coriolis/.test(fA.definition || ""), fA && JSON.stringify(fA));
+  check("C 上下文不足时保留 ambiguous", fB && fB.status === "ambiguous" && (fB.candidates || []).length >= 2, fB && JSON.stringify(fB));
+  check("C 单字母符号不做子串匹配（data 中的 a）", cC && !cC.symbolRefs.some((r) => r.base === "a"));
+
+  console.log("== 回归 D：章边界 ==");
+  const D_MD = `# Chapters\n\n## 1. First\n\nCH1INTRO ${words(60, "first chapter intro")}\n\n### 1.1 Section A\n\nCH1A ${words(60, "section a")}\n\n### 1.2 Section B\n\nCH1B ${words(60, "section b")}\n\n## 2. Second\n\n### 2.1 Only\n\nCH2ONLY ${words(12, "short second")}\n\n## 3. Third\n\n### 3.1 Section C\n\nCH3C ${words(60, "section c")}\n`;
+  const D = await analyzeDocument({ body: D_MD, settings: settingsFor({ textSplitMinLength: 600, textSplitMaxLength: 1800 }), log: () => {} });
+  check("D 无块同时含两个章标题", D.chunks.every((c) => chapterHeadsIn(c) <= 1), D.chunks.map((c) => chapterHeadsIn(c)));
+  check("D 无块以标题结尾", D.chunks.every((c) => !endsWithHeading(c)));
+  check("D 章标题与其正文同块（2 与 CH2ONLY）", D.chunks.some((c) => c.content.includes("## 2. Second") && c.content.includes("CH2ONLY")));
+  check("D 短章不与邻章合并", D.chunks.every((c) => !(c.content.includes("CH2ONLY") && (c.content.includes("CH1B") || c.content.includes("CH3C")))));
+  check("D 三章标题均保留", ["## 1. First", "## 2. Second", "## 3. Third"].every((h) => D.chunks.some((c) => c.content.includes(h))));
+
+  console.log("== 回归 E：附录边界 ==");
+  const E_MD = `# Book\n\n## 1. Body\n\nBODY ${words(80, "body")}\n\n## Appendix A. Fourier\n\n### A1. Intro\n\nA1BODY ${words(30, "a1")}\n\n### A2. Spectrum\n\nA2BODY ${words(30, "a2")}\n\n## Appendix B. EOF\n\n### B1. Problem\n\nB1BODY ${words(30, "b1")}\n`;
+  const E = await analyzeDocument({ body: E_MD, settings: settingsFor({ textSplitMinLength: 400, textSplitMaxLength: 1600 }), log: () => {} });
+  check("E 附录标题与自身正文同块（A 与 A1BODY）", E.chunks.some((c) => c.content.includes("Appendix A") && c.content.includes("A1BODY")));
+  check("E 附录标题与自身正文同块（B 与 B1BODY）", E.chunks.some((c) => c.content.includes("Appendix B") && c.content.includes("B1BODY")));
+  check("E 附录 A/B 不混块", E.chunks.every((c) => !(c.content.includes("A1BODY") && c.content.includes("B1BODY"))));
+  check("E 附录标题不孤立", E.chunks.every((c) => !endsWithHeading(c)));
+
+  console.log("== 回归 F：类型化引用（图题注/表格体/公式，正文提及不算） ==");
+  const F_MD = `# Refs\n\n## 1 Data\n\nEquation and objects:\n\n$$\nE = m c^2 \\tag{5}\n$$\n\nFigure 3.1 Map of the study area.\n\nTable 2.1 Observed values.\n\n| Parameter | Value |\n| --- | --- |\n| alpha | 1 |\n| beta | 2 |\n\n## 2 Use\n\nAs shown in Figure 3.1, the values follow Eq. (5) and Table 2.1. Figure 9.9 is missing entirely. ${words(20, "usage")}\n`;
+  const F = await analyzeDocument({ body: F_MD, settings: settingsFor({ textSplitMinLength: 200, textSplitMaxLength: 5000 }), log: () => {} });
+  const fUse = F.chunks.find((c) => c.content.includes("As shown in Figure 3.1"));
+  const prem = (fUse && fUse.premise) || "";
+  check("F 图引用取到题注", prem.includes("Map of the study area"));
+  check("F 公式引用取到公式块", prem.includes("E = m c^2"));
+  check("F 表引用取到表格体（表头+数据行）", prem.includes("| Parameter | Value |") && prem.includes("| alpha | 1 |"));
+  check("F 正文提及句不冒充题注", !prem.includes("As shown in Figure 3.1"));
+  check("F 缺失图目标标为 unresolved", (fUse.unresolvedRefs || []).some((r) => /9\.9/.test(r.label) && /caption not found/.test(r.reason)), JSON.stringify(fUse && fUse.unresolvedRefs));
+
+  console.log("== 回归 G：公式/表格/列表与解释句完整性 ==");
+  const G_MD = `# Integrity\n\n## 1 Formulas\n\nIntro before the formula.\n\n$$\nF = ma \\tag{7}\n$$\n\nwhere $a$ is acceleration and $m$ the mass.\n\nA list follows:\n\n- item one\n- item two\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n## 2 Next\n\nTail text stays. ${words(30, "tail")}\n`;
+  const G = await analyzeDocument({ body: G_MD, settings: settingsFor({ textSplitMinLength: 100, textSplitMaxLength: 400 }), log: () => {} });
+  const gAll = G.chunks.map((c) => c.content).join("\n");
+  check("G 公式块完整且与 where 解释同块", G.chunks.some((c) => c.content.includes("F = ma") && c.content.includes("where $a$ is acceleration")));
+  check("G 列表与表格不被截断", gAll.includes("- item one") && gAll.includes("- item two") && gAll.includes("| 1 | 2 |"));
+  check("G 全文无丢失（归一化后体量一致）", gAll.replace(/\s+/g, "").length === G_MD.replace(/^# .*$/m, "").replace(/\s+/g, "").length - 0, [gAll.replace(/\s+/g, "").length, G_MD.replace(/\s+/g, "").length]);
+
+  console.log("== 回归 H：整篇结构（fixture + 真实文档） ==");
+  const H = await analyzeDocument({ body: fs.readFileSync(FIXTURE_MD_PATH, "utf8"), settings: settingsFor(), log: () => {} });
+  check("H 标题为元数据", H.documentTitle === "Test Book of Climate", H.documentTitle);
+  check("H 符号表与命名示例均为文档级资源", H.resources.some((r) => r.kind === "symbols") && H.resources.some((r) => r.kind === "nomenclature" && /Nomenclature/.test(r.heading)));
+  check("H 符号表不进入正文块", H.chunks.every((c) => !c.content.includes("conductive capacity of the surface layer")));
+  check("H 正文从 1. Introduction 开始", H.chunks[0].content.startsWith("## 1. Introduction"));
+  check("H 章节 1/2/3 与附录 A/B 独立", ["## 1. Introduction", "## 2. Nature", "## 3. Basic", "Appendix A", "Appendix B"].every((h) => H.chunks.some((c) => c.content.includes(h))));
+  check("H 无块以标题结尾", H.chunks.every((c) => !endsWithHeading(c)));
+  check("H 章与附录不混块", H.chunks.every((c) => !(c.content.includes("3.2 Equations of Motion") && c.content.includes("Appendix A"))));
+  const REAL_DOC = "/Users/xsc/d/try/Peixoto-and-Oort__Physics of Climate/Physics of Climate-cleaned/Physics of Climate-processed.md";
+  if (fs.existsSync(REAL_DOC)) {
+    const real = await analyzeDocument({ body: stripReferences(fs.readFileSync(REAL_DOC, "utf8")).body, settings: settingsFor({ textSplitMinLength: 1500, textSplitMaxLength: 6000 }), log: () => {} });
+    check("H* 真实文档：书名不成为块", real.documentTitle === "Physics of Climate" && real.chunks.every((c) => !/^#{0,6}\s*Physics of Climate\s*$/.test(c.content.trim())));
+    check("H* 真实文档：符号表与命名示例为资源", real.resources.some((r) => r.kind === "symbols") && real.resources.some((r) => r.kind === "nomenclature"));
+    check("H* 真实文档：正文从 1. Introduction 开始", real.chunks[0].content.startsWith("## 1. Introduction"));
+    check("H* 真实文档：章标题不孤立、章不混块", real.chunks.every((c) => !endsWithHeading(c) && chapterHeadsIn(c) <= 1));
+    check("H* 真实文档：附录 A/B 边界保留", real.chunks.some((c) => c.content.includes("Appendix A")) && real.chunks.some((c) => c.content.includes("Appendix B")));
+  } else {
+    console.log("  （跳过真实文档检查：文件不存在）");
+  }
+
+  console.log("== 回归 I/J：可选 LLM 增强 ==");
+  const I_MD = `# Doc\n\n## List of Symbols and Definitions\n\n| f | (1) Coriolis parameter; (2) frequency |\n\n## 1 Intro\n\nThe term $f$ appears here. ${words(20, "intro")}\n`;
+  const ISettings = settingsFor();
+  ISettings.taskConfig.semanticEnrichment = { enabled: false, modelKey: "primary", timeoutMs: 5000, retries: 0, concurrency: 1, maxCalls: 5, cache: true };
+  ISettings.models = {};
+  const I = await analyzeDocument({ body: I_MD, settings: ISettings, log: () => {} });
+  check("I LLM 关闭：零调用、无需模型配置", I.enrichment.enabled === false && I.enrichment.calls === 0);
+  check("I LLM 关闭：确定性结果仍完整", I.chunks.length > 0 && I.chunks[0].content.includes("$f$") && I.chunks[0].symbolRefs.length > 0);
+
+  const JSettings = settingsFor();
+  JSettings.taskConfig.semanticEnrichment = { enabled: true, modelKey: "primary", timeoutMs: 5000, retries: 0, concurrency: 1, maxCalls: 5, cache: true };
+  JSettings.models = { primary: { endpoint: "http://127.0.0.1:9/v1", modelId: "mock-model" } };
+  const mkChunks = () => [
+    {
+      index: 1,
+      content: "The term f appears in the momentum equation.",
+      symbolRefs: [
+        { symbol: "f", key: "normal@f", status: "ambiguous", evidence: "f appears", definitions: [], candidates: [{ meaning: "Coriolis parameter", source: "List" }, { meaning: "frequency", source: "List" }] },
+        { symbol: "g", key: "normal@g", status: "resolved", definition: "gravity", definitions: [{ meaning: "gravity", source: "List" }], evidence: "g" },
+      ],
+    },
+  ];
+  const cachePath = path.join(os.tmpdir(), `mdcf-enrich-${Date.now()}.json`);
+  const j1 = mkChunks();
+  let calls = 0;
+  const mockOk = async () => {
+    calls++;
+    return '{"decision":"resolved","selected_index":0,"evidence":"Coriolis term in momentum equation","confidence":0.92}';
+  };
+  const r1 = await enrichSymbolRefs(j1, { settings: JSettings, callModel: mockOk, cachePath });
+  check("J 仅多义符号调用模型（已解析的不调用）", calls === 1 && r1.calls === 1 && r1.cacheHits === 0, JSON.stringify({ calls, r1: { calls: r1.calls, cacheHits: r1.cacheHits } }));
+  check("J 决策应用且不改写正文", j1[0].symbolRefs[0].status === "resolved" && j1[0].symbolRefs[0].definition === "Coriolis parameter" && j1[0].content === "The term f appears in the momentum equation.");
+  const j2 = mkChunks();
+  let calls2 = 0;
+  const r2 = await enrichSymbolRefs(j2, { settings: JSettings, callModel: async () => { calls2++; throw new Error("should not be called"); }, cachePath });
+  check("J 缓存命中：不重复调用且结果一致", calls2 === 0 && r2.cacheHits === 1 && j2[0].symbolRefs[0].status === "resolved", JSON.stringify({ calls2, r2: { calls: r2.calls, cacheHits: r2.cacheHits } }));
+  const j3 = mkChunks();
+  const r3 = await enrichSymbolRefs(j3, { settings: JSettings, callModel: async () => { throw new Error("model down"); }, cachePath: cachePath + ".fail" });
+  check("J 模型失败：确定性回退、记录错误、不崩溃", r3.errors === 1 && j3[0].symbolRefs[0].status === "ambiguous" && r3.logs.some((l) => /model down/.test(l.error || "")));
+  fs.rmSync(cachePath, { force: true });
+  fs.rmSync(cachePath + ".fail", { force: true });
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
-factualTests().then(() => {
+factualTests()
+  .then(() => structuralTests())
+  .then(() => {
   console.log(`\n结果: ${passed} 通过, ${failed} 失败`);
   process.exit(failed ? 1 : 0);
 }).catch((e) => {

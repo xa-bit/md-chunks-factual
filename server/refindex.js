@@ -241,6 +241,7 @@ function buildPremiseForChunk(chunk, chunks, index, { maxChars = 2000 } = {}) {
     }
     const startLine = hit.source && hit.source.lineRange ? hit.source.lineRange.startLine : null;
     const chunkIndex = startLine ? locate(startLine) : null;
+    if (chunkIndex !== null && chunkIndex === chunk.index) continue; // 目标就在本块，无需再作前提
     const text = clipSnippet(hit.text, Math.max(200, maxChars - total));
     total += text.length;
     out.push({

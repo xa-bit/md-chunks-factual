@@ -5,3 +5,4 @@ node_modules/
 nohup.out
 __pycache__/
 .DS_Store
+server/.enrich-cache.json

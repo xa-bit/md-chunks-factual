@@ -28,17 +28,17 @@ function sha256(s) {
   return crypto.createHash("sha256").update(String(s)).digest("hex");
 }
 
-function loadCache() {
+function loadCache(cachePath = CACHE_PATH) {
   try {
-    return JSON.parse(fs.readFileSync(CACHE_PATH, "utf8"));
+    return JSON.parse(fs.readFileSync(cachePath, "utf8"));
   } catch {
     return {};
   }
 }
 
-function saveCache(cache) {
+function saveCache(cache, cachePath = CACHE_PATH) {
   try {
-    fs.writeFileSync(CACHE_PATH, JSON.stringify(cache), "utf8");
+    fs.writeFileSync(cachePath, JSON.stringify(cache), "utf8");
   } catch {
     /* 缓存写不进去不影响主流程 */
   }
@@ -80,7 +80,7 @@ function parseDecision(text) {
  * @param {Object} p {settings, log, callModel?}
  * @returns {{enabled:boolean, calls:number, cacheHits:number, errors:number, logs:Array, usage:Object}}
  */
-async function enrichSymbolRefs(chunks, { settings, log = () => {}, callModel = chatCompletion } = {}) {
+async function enrichSymbolRefs(chunks, { settings, log = () => {}, callModel = chatCompletion, cachePath = CACHE_PATH } = {}) {
   const cfg = (settings.taskConfig && settings.taskConfig.semanticEnrichment) || {};
   const stats = { enabled: !!cfg.enabled, calls: 0, cacheHits: 0, errors: 0, logs: [], usage: null };
   if (!cfg.enabled) return stats;
@@ -91,7 +91,7 @@ async function enrichSymbolRefs(chunks, { settings, log = () => {}, callModel = 
     stats.logs.push({ level: "error", msg: `语义增强已启用，但模型 ${modelKey} 未配置接口地址 → 回退到确定性结果` });
     return stats;
   }
-  const cache = loadCache();
+  const cache = loadCache(cachePath);
   const timeoutMs = Math.max(5000, Number(cfg.timeoutMs) || 60000);
   const retries = Math.max(0, Math.min(3, Number(cfg.retries) ?? 1));
   const concurrency = Math.max(1, Math.min(8, Number(cfg.concurrency) || 2));
@@ -159,7 +159,7 @@ async function enrichSymbolRefs(chunks, { settings, log = () => {}, callModel = 
     },
     concurrency
   );
-  saveCache(cache);
+  saveCache(cache, cachePath);
   if (stats.calls) log(`语义增强：调用模型 ${stats.calls} 次（缓存 ${stats.cacheHits}，失败 ${stats.errors}）`);
   return stats;
 }

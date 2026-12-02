@@ -100,6 +100,7 @@
         <span id="browse-summary" class="summary"></span>
       </div>
       <div id="logic-tree" class="logic-tree hidden"></div>
+      <div id="browse-structure" class="logic-tree hidden"></div>
       <div id="browse-layout" class="browse-layout hidden">
         <ul id="chunk-list" class="chunk-list"></ul>
         <div id="chunk-detail" class="chunk-detail"></div>
@@ -157,6 +158,11 @@
         <label class="field">
           <span>前提包上限（字符/块）</span>
           <input type="text" id="set-deriv-max" style="width: 110px" />
+        </label>
+        <label class="checkbox-field" style="margin-top: 22px"><input type="checkbox" id="set-enrich" /> 语义增强（可选 LLM：仅多义符号消歧）</label>
+        <label class="field">
+          <span>增强调用上限（次/篇）</span>
+          <input type="text" id="set-enrich-max" style="width: 110px" />
         </label>
         <label class="field">
           <span>仅切分前 N 块（0=全部）</span>

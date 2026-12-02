@@ -104,7 +104,7 @@ function chunksMarkdown({ stem, inputPath, chunks, minSplitLength, maxSplitLengt
   lines.push(`# md-chunks Chunking Result: ${stem}`);
   lines.push("");
   lines.push(`- Source: ${inputPath || "(unknown)"}`);
-  if (profile) lines.push(`- Document type: ${profile.docType}${profile.docLabel ? ` (${profile.docLabel})` : ""} → factual flow (section-complete-first chunking) (${profile.source})`);
+  if (profile) lines.push(`- Document type: ${profile.docType}${profile.docLabel ? ` (${profile.docLabel})` : ""} → factual flow (chapter-complete-first, section-complete-second) (${profile.source})`);
   if (minSplitLength) lines.push(`- Split params: min ${minSplitLength} / max ${maxSplitLength} chars`);
   lines.push("- " + chunks.length + " chunks in total (per-chunk question generation happens in chunks-q)");
   lines.push("- Chunk bodies are embedded as-is in Markdown (in-chunk headings demoted by 2 levels), so $..$/$$..$$ formulas, tables and superscripts render directly in preview");

@@ -88,6 +88,32 @@ function chunkSummary(chapterTitle, units, part) {
   return part ? `${base} - Part ${part.i}/${part.n}` : base;
 }
 
+/** 块尾的标题行移到下一块开头：标题必须与自己的正文同块 */
+function moveTrailingHeadings(parts) {
+  for (let i = 0; i < parts.length - 1; i++) {
+    const lines = parts[i].split("\n");
+    const moved = [];
+    while (lines.length) {
+      const t = lines[lines.length - 1].trim();
+      if (!t) {
+        moved.unshift(lines.pop());
+        continue;
+      }
+      if (/^#{1,6}\s+/.test(t)) {
+        moved.unshift(lines.pop());
+        continue;
+      }
+      break;
+    }
+    if (!moved.length) continue;
+    const rest = lines.join("\n").trim();
+    if (!rest) continue;
+    parts[i] = rest;
+    parts[i + 1] = moved.join("\n").trim() + "\n\n" + parts[i + 1];
+  }
+  return parts.filter((p) => p.trim());
+}
+
 /** 打包一个章（或前置区）的单元 */
 function packUnits(units, min, max, chapterTitle, carryText) {
   const out = [];
@@ -120,7 +146,7 @@ function packUnits(units, min, max, chapterTitle, carryText) {
     }
     if (unitText.length > max) {
       flush();
-      const parts = splitLongSectionSimple({ content: unitText }, max);
+      const parts = moveTrailingHeadings(splitLongSectionSimple({ content: unitText }, max));
       parts.forEach((p, i) => {
         out.push({
           start: u.start,
@@ -297,6 +323,30 @@ function segmentChapters(doc, settings, { log = () => {} } = {}) {
     } else {
       cleaned.push({ ...rows[0], content: pendingHead, charLen: pendingHead.length });
     }
+  }
+  // 块尾若是标题行（例如 Part 切分点正好落在小标题前），把标题移到下一块开头
+  for (let i = 0; i < cleaned.length - 1; i++) {
+    const lines = cleaned[i].content.split("\n");
+    const moved = [];
+    while (lines.length) {
+      const t = lines[lines.length - 1].trim();
+      if (!t) {
+        moved.unshift(lines.pop());
+        continue;
+      }
+      if (/^#{1,6}\s+/.test(t)) {
+        moved.unshift(lines.pop());
+        continue;
+      }
+      break;
+    }
+    if (!moved.length) continue;
+    const rest = lines.join("\n").trim();
+    if (!rest) continue;
+    cleaned[i].content = rest;
+    cleaned[i].charLen = rest.length;
+    cleaned[i + 1].content = (moved.join("\n").trim() + "\n\n" + cleaned[i + 1].content).trim();
+    cleaned[i + 1].charLen = cleaned[i + 1].content.length;
   }
   cleaned.forEach((r, i) => (r.index = i + 1));
   log(`章节优先切分：${cleaned.length} 块（${chapters.length} 章/附录；min ${min} / max ${max}）`);

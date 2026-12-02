@@ -3,8 +3,9 @@
 /**
  * 文献结构与切分（md-chunks-factual 核心：教材/陈述性文件专版）：
  *
- * - readDocProfile（tags.json 文献类型读取，仅作展示）、splitStructured（simple 模式切分）、
- *   思路树（buildLogicTree）。
+ * - readDocProfile（tags.json 文献类型读取，仅作展示）、buildLogicTree（思路树）；
+ * - splitStructured 为旧 simple 模式入口（自测/兼容用）：正式流水线已改为
+ *   docstruct（标题/文献级资源）+ segment（章优先切分），见 docpipe.js。
  * - 切分语义（仿 easy-dataset simple 模式）：以小节（heading 块）为原子单位，max 内不拆小节、
  *   小段累积至 min 才成块、仅单个小节自身 > max 时才在小节内部原子化再切（公式/表格不可分割，
  *   产生 Part i/N 标注）、文末剩余小节尽量并入最后一块。全流程零 LLM、零角色分类。

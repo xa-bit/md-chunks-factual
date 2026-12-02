@@ -1,6 +1,10 @@
 # md-chunks-factual · 教材/陈述性文献的 Markdown 切分器（md-chunks 的 factual 专版）
 
-md-chunks-factual 是 [md-chunks](../md-chunks) 按 research / factual 拆分后的 **factual（教材/陈述性著作）专版切分器**：simple 模式切分（**小节完整优先**：max 内不拆小节、小段累积至 min、仅单个小节超长时才内部再切并带 Part i/N 标注）+ 引用回溯前提包，**全流程零 LLM、零角色分类**（切分链路不调用任何模型、也不读取模型配置）。research 科研文献的角色分类 + 章节聚合切分在 md-chunks 项目中。分块产物（`-chunks.jsonl`）是下游 [chunks-q-factual](../chunks-q-factual) 的输入契约。
+md-chunks-factual 是 [md-chunks](../md-chunks) 按 research / factual 拆分后的 **factual（教材/陈述性著作）专版切分器**：
+**章节优先（chapter-complete-first, section-complete-second）**的确定性切分 + 文献级符号资源 + 类型化引用回溯。
+切分主体**不调用任何模型**（零 LLM）；只有可选的「语义增强」（多义符号消歧）会在开启时调用模型，且只返回结构化决策、不改写正文。
+
+分块产物（`-chunks.jsonl`）是下游 [chunks-q-factual](../chunks-q-factual) 的输入契约；文献级资源（书名、符号表、术语表…）单独落在 `-resources.json`，与块正文严格分离。
 
 流水线位置：
 
@@ -15,7 +19,20 @@ cd md-chunks-factual && npm start     # http://localhost:3219（PORT=xxxx 可换
 npm test                              # 离线自测（不联网、不调模型）
 ```
 
-设置页底部的模型区仅为**界面兼容**：供应商下拉自动填接口地址、扫描模型（OpenAI 兼容 `/models`）、扫描思考等级（逐候选探测 `reasoning_effort` / `thinking.type` / `enable_thinking` 写法并存为 `reasoningId`）、测试连通性——这些接口存在，但**切分全程不调用模型**，`reasoningId` 只会在未来出现 LLM 调用时才被附加。
+设置页底部的模型区：供应商下拉自动填接口地址、扫描模型（OpenAI 兼容 `/models`）、扫描思考等级（逐候选探测 `reasoning_effort` / `thinking.type` / `enable_thinking` 写法并存为 `reasoningId`）、测试连通性。
+**只有开启「语义增强」时才会真正调用模型**；默认关闭时切分不需要任何模型配置。
+
+## 处理流程（Stage 1–7）
+
+| 阶段 | 做什么 | 实现 |
+|---|---|---|
+| 1 结构识别 | 识别文档标题（→ `documentTitle` 元数据）与文献级资源（符号表 / 命名示例 / 目录 / 前言 / 致谢 / 索引…），连同原文、行号、来源、状态、置信度保留 | `server/docstruct.js` |
+| 2 文献级资源 | 从符号表解析全局符号注册表：一个符号允许多个定义；畸形行（缺符号 / 缺定义 / 一行多义）保守标记，不臆造关联 | `server/symbols.js` |
+| 3 章优先切分 | 章 / 附录为硬边界，章内以一级小节为原子单位装箱，标题亲和、超长节内部再切 Part i/N | `server/segment.js` |
+| 4 可选语义增强 | 仅对「多义符号」做 LLM 消歧（默认关闭；结构化决策 / 允许弃权 / 缓存 / 限流 / 失败回退） | `server/enrich.js` |
+| 5 逐块引用 | 每块只附块内真正用到的符号定义（`symbolRefs`）；类型化引用索引回溯 Eq/Sec/Fig/Table/Appendix（`premise` / `premiseRefs` / `unresolvedRefs`） | `server/refindex.js` |
+| 6 完整性校验 | 章边界、标题不孤立、正文无丢失（文本按原文行切片，行号可追溯） | `server/segment.js` + 自测 |
+| 7 输出 | `-chunks.jsonl` / `-chunks.md` / `-resources.json` / `-refs.json` / `-chunks-meta.json` | `server/pipeline.js`、`server/review.js` |
 
 ## 从 md 到 chunks（完整流程）
 
@@ -33,75 +50,96 @@ npm test                              # 离线自测（不联网、不调模型�
      | `*-chunks.jsonl` | 目录 `D` | 直接写进 `D`（不再套 `<stem>-chunks/`） |
 
      例：`…/Physics of Climate-cleaned/Physics of Climate-processed.md` + 输出目录 `…/Physics of Climate`
-     → `…/Physics of Climate/Physics of Climate-processed-chunks/Physics of Climate-processed-chunks.jsonl`。
+     → `…/Physics of Climate/Physics of Climate-processed-chunks/`。
      另：不要把 `-chunks` 产物目录本身选成输出目录，否则会再套一层 `<stem>-chunks/`。
 4. **生成任务清单**：逐条判定并在条目里显示目标目录
-   - `✔ 已切分`：目标目录里已有本工具产物——`<stem>-chunks.jsonl` 存在，**且**同目录 `<stem>-chunks-meta.json` 的 `tool = md-chunks-factual`；
-   - `○ 待处理`：输入存在但目标产物还没有，或只有 research 版/旧配置的产物（没有该 meta，允许重切）；
+   - `✔ 已切分`：`<stem>-chunks.jsonl` 存在，**且**同目录 meta 的 `tool = md-chunks-factual`；
+   - `○ 待处理`：输入存在但目标产物还没有，或只有 research 版/旧配置的产物；
    - `✗ 缺 md-clean 产物` / `✗ 不能作为输入`：路径不存在 / 输入是 `*-chunks.md` 或非 `.md` 文件。
    勾选「覆盖已存在分块文件」后，已切分条目也会重切。
-5. **开始处理**：逐文件串行（可设逐文件间隔），支持「暂停/继续」「停止」；停止会在当前文献收尾时清理本次未完成的新产物（重划分时保留输入 jsonl 本身），日志逐篇输出。
-6. **处理中做了什么**（[server/pipeline.js](server/pipeline.js:122) `chunkDocument`）：
-   1. 读全文，**剥离 References 段**并把文献表快照写入 `-refs.json`（切分与下游都不见文献表）；
-   2. 按标题切小节 → simple 模式装箱（见「切分语义」）；
-   3. 逐块生成摘要：把块内所有标题按层级拼成路径串（规则生成，无模型）；
-   4. **引用回溯前提包**：从块内抽取 Eq / Sec / Fig / Table / Appendix 引用，先在**前文**块、找不到再搜**文末**块，取被依赖片段写入 `premise` / `premiseRefs`，总长受「前提包上限」限制；
-   5. 落盘 `-chunks.jsonl` / `-chunks.md` / `-chunks-meta.json` / `-refs.json`。
-7. **浏览校验**：浏览区填同一条 md 路径 + 输出目录 →「浏览」：优先读已有 `-chunks.jsonl`，没有就按当前设置**即时重切**；页面展示思路树、块列表、前提包与全文（可渲染 LaTeX 公式），另可「打开浏览文件所在目录」。
-   注意：浏览的即时重切只写 `-chunks.jsonl` / `-chunks.md`，**不写 meta 与 refs**，所以任务清单仍会显示「待处理」——要正式产物请走「开始处理」。
-8. **交给下游**：chunks-q-factual 读 `<stem>-chunks.jsonl` 生成问题。本工具不分配提问角度（GA）、不做角色分类：`role` 固定 `"other"`、`skipGen` 固定 `false`。
+5. **开始处理**：逐文件串行（可设逐文件间隔），支持「暂停/继续」「停止」；停止会在当前文献收尾时清理本次未完成的新产物（重划分时保留输入 jsonl 本身）。
+6. **处理中做什么**：剥离 References → 结构识别（书名/资源）→ 章优先切分 → 逐块符号引用 → 类型化引用回溯 → 落盘（详见上表）。
+7. **浏览校验**：浏览区填 md 路径 + 输出目录 →「浏览」：优先读已有 `-chunks.jsonl`（结构信息取自 meta）；没有就按当前设置即时重切。页面展示**文档结构（标题/资源/符号统计）**、思路树、块列表（章节路径 / 原文行号 / 前提 / 符号 / 未解析引用）与全文（可渲染 LaTeX）。
+   注意：浏览的即时重切只写 `-chunks.jsonl` / `-chunks.md`，**不写 meta / resources / refs**，任务清单仍显示「待处理」——要正式产物请走「开始处理」。
+8. **交给下游**：chunks-q-factual 读 `<stem>-chunks.jsonl` 生成问题；本工具不分配提问角度（GA）、不做角色分类（`role` 固定 `"other"`、`skipGen` 固定 `false`）。
 
-## 任务入口（两类输入）
+## 切分语义（章节优先）
 
-| 入口 | 输入 | 输出 |
+1. **章/附录是硬边界**：数字编号（`1. Introduction`）、`Chapter N`、`Appendix A/B` 都识别为章级单元；块绝不跨章，短章宁可短也不与邻章合并。
+2. **章标题跟随正文**：章标题永远与本章第一段正文同块；只有标题没有正文的"空小节"并入下一个正文单元，**不单独成块、也不留在上一块块尾**。
+3. **章内小节优先**：以章内一级小节为原子单位（连同其子小节、公式、表格），小段累积到 ≥ min 才成块；`min ≤ 小节 ≤ max` 的小节整体成块，绝不拆开。
+4. **超长小节内部再切**：段落 → 句子 → 定长兜底；公式/表格为原子单元；块带 `Part i/N` 标注；切分点若正好落在小标题前，标题会移到下一块开头。
+5. **文末剩余小节**并入最后一块（≤ max 时）。
+
+块摘要按真实层级生成（`章 > 节`，多节块用 `;` 连接），不再把互不相关的标题串成一条。
+
+## 文献级资源与符号引用
+
+- **识别范围**：`List of Symbols and Definitions` / `List of Symbols` / `Nomenclature` / `Example of Nomenclature` / `Symbols and Notation` / `Glossary` / `List of Abbreviations` / `List of Acronyms` / `Units and Constants` / `Physical Constants` / `Table of Contents` / `Preface` / `Foreword` / `Acknowledgements` / `Index`。
+- **结构约束**：只有位于正文开始之前（或文末 Index/Glossary）的同名标题才是资源；章节内部的 `Introduction`、`Definitions` 不会被误删。
+- **保留原始内容**：资源的标题、原文、行号范围、来源、状态、置信度写入 `-resources.json`，不进入正文块，也不生成问题。
+- **全局符号注册表**：支持拉丁/希腊字母、上下标、粗体/矢量/张量/上划线记号、多字符符号（`gpm`、`mb`、`div`…）；`v`、`\mathbf{v}`、`\bar{v}` 各自独立，不合并。
+- **畸形表格保守处理**：缺符号的定义、缺定义的符号、被错放到符号列的定义都单独记录为 `incomplete/ambiguous`，保留原始行供人工复核；从不臆造符号—定义关联。
+- **逐块匹配（`symbolRefs`）**：只在数学环境或词边界命中（`a` 不会命中 `data` 中的子串）；多义符号按局部上下文关键词打分消歧，分不出时明确标 `ambiguous`（附候选），不静默猜测。
+- 定义**只写进 `symbolRefs`**，`content` 始终是原始正文；人读版 md 单列 "Symbol references" 区。
+
+## 类型化引用回溯
+
+每种引用只认"真实对象"，找不到就记 `unresolvedRefs`（绝不拿正文句子冒充）：
+
+| 类型 | 索引对象 | 找不到时 |
 |---|---|---|
-| **文件夹扫盘（次级扫描）** | 指定文件夹后递归检索：某文件夹下**同时**存在 `<stem>-chunks.md` 与 `<stem>-chunks.jsonl` 时，把该 **jsonl 加入队列**（拼接既有分块正文后按当前切分长度重新划分） | **该文件夹为输出目录**：`-chunks.jsonl` / `-chunks.md` / `-chunks-meta.json` 原地更新；`-refs.json` 保留原文件（重划分无法从 jsonl 还原文献表） |
-| **文件模式** | `*.md`（常规切分）或 `*-chunks.jsonl`（重划分），可混用 | md → `<输出目录>/<stem>-chunks/`（输出目录留空则 md 同级）；jsonl → 默认 jsonl 所在文件夹（可显式覆盖） |
+| Equation | 公式块 + `\tag{}`/行尾编号 + 引导句 | unresolved `equation (x) not found` |
+| Figure | **题注行**（"Figure 3.1 …"，排除 "Figure 3.1 shows…" 这类正文叙述） | unresolved（正文提及不算题注） |
+| Table | 题注 + 实际表格块（表头与数据行） | unresolved（正文提及不算表格） |
+| Section | 编号标题 + 首句 | unresolved |
+| Appendix | `Appendix A/B` 标题 + 首句 | unresolved |
 
-典型用途：research 版/旧配置把教材切成过少过大的块（如整本 2 块）时，把重划分任务交给本工具——拼接既有分块正文后按 simple 模式重新划分，前提包整体重建，meta 记录 `rechunkOf` 与 `before`（划分前后块数、最大块字符数）。
+命中项写入 `premise` / `premiseRefs`（兼容字段 `name`/`chunkIndex` + 新增 `type`/`label`/`status`/`source`），并受 `maxPremiseChars` 上限约束。
 
-**输入/输出选择**：文件模式每行「选择…」在服务端目录弹窗中挑 `.md` 或 `*-chunks.jsonl`（`*-chunks.md` 产物与隐藏目录已过滤；含 jsonl 的 `*-chunks` 产物目录仍可见，便于重划分）；「输出目录」「文献库根目录」点「选择…」后进到目标目录按「选择当前目录」。设置里保存的旧机器路径（如 `/mnt/d/...`）会自动回退到最近存在的上级目录。
+## 可选语义增强（LLM）
 
-**模型配置同步**：设置页模型区与其它项目一致（供应商→接口地址、扫描模型、扫描思考等级、测试），并可「同步模型配置」从同目录下其他项目（md-clean / md-chunks / chunks-q / q-a）一键导入（含 DeepSeek 端点与 API Key）。
+```jsonc
+// settings.taskConfig.semanticEnrichment（默认关闭）
+{ "enabled": false, "modelKey": "primary", "timeoutMs": 60000,
+  "retries": 1, "concurrency": 2, "maxCalls": 30, "cache": true }
+```
 
-## 切分语义（simple 模式）
-
-1. 相邻小段预处理合并（合并后 ≤ max 才合）；
-2. 小节累积到 ≥ min 才成块；min ≤ 小节 ≤ max 的小节**整体单独成块，绝不拆开**；
-3. 仅单个小节 > max 时在小节内部再切（段落 → 句子 → 定长兜底；公式/表格为原子单元），块带 `Part i/N` 标注；
-4. 文末剩余小节尽量并入最后一块（≤ max 时）。
-
-已修复 easy-dataset 原方案的一个静默丢字缺陷：超长小节内部再切时，句切正则只保留以终止符结尾的句子，**最后一个终止符之后的未收尾文本（无句号的公式/表格/列表段）会被整段丢弃**——本工具已修正为尾段参与装箱。
-
-## 上下文预算（与下游生成对齐）
-
-设置页的「按上下文自动计算切分长度」沿用 md-chunks 的双约束（取小）：
-
-- 输入约束 =（上下文 − 模板预留 − 输出预留）× 字符/token − 前提预留（前提包会随块内容一起进入生成对话）；
-- 输出约束 = 该块将生成的 `ceil(max / 每 N 字符 1 问)` 个问题 JSON 能放进「预留输出 tokens」（另有 chunks-q 单次调用 **8192 tokens 硬顶**）；
-- `min` 是碎块合并门槛，取 `clamp(max/16, 800, 4000)`，实际块大小仍由章节边界决定。
-
-参数 `questionGenLength` 与 chunks-q-factual 的「每 N 字符 1 问」对齐。
+- **只做多义符号消歧**：输入符号 + 候选定义 + 局部原文；输出 `{decision:"resolved", selected_index, evidence, confidence}` 或 `{decision:"unresolved", reason}`，允许弃权。
+- **绝不改写正文**：决策只影响 `symbolRefs` 的状态与选中定义。
+- **控制项**：开关、超时、重试、并发、每篇调用上限；按 `prompt 版本 + 模型 + 输入哈希` 缓存（`server/.enrich-cache.json`，gitignored）。
+- **日志**：`meta.enrichment` 记录每次调用的任务/符号/模型/耗时/决策/错误（**不含 API Key**）。
+- **回退**：模型不可用、超时或返回不可解析时保持确定性结果（`ambiguous`），流程不中断。
 
 ## 产物（内容纯英文）
 
 | 文件 | 内容 |
 |---|---|
-| `<stem>-chunks.jsonl` | 每行 `{index, summary, charLen, content, role:"other", skipGen:false, premise, premiseRefs}`；`premise` 为 `null` 表示该块无需前提 |
-| `<stem>-chunks.md` | 人读版（紧凑英文块标题 + 前提引用 + 全文，公式可直接预览渲染） |
-| `<stem>-chunks-meta.json` | 运行元数据：`tool` / `version` / `stem` / `input` / `outDir` / `createdAt` / `durationSec` / `partial` / `docProfile` / `logicTree`（思路树：块 → 所属小节 → 字符数）/ `taskConfig` / `counts{chunks,skipped,premiseChunks}` / `files`；重划分另含 `rechunkOf` / `before` |
+| `<stem>-chunks.jsonl` | 每行：`index` / `summary` / `charLen` / `content` / `role:"other"` / `skipGen:false` / `premise` / `premiseRefs`（下游契约，保持不变）<br>新增：`documentTitle` / `chapterPath` / `sectionPath` / `headings` / `symbolRefs` / `unresolvedRefs` / `sourceRange` / `part` |
+| `<stem>-chunks.md` | 人读版：逐块正文 + **Premises** / **Symbol references** / **Unresolved references** 分区；正文按原文内嵌（标题降 2 级），公式可渲染 |
+| `<stem>-resources.json` | `documentTitle` + `resources[]`（标题/原文/行号/状态/置信度/父子关系）+ `symbols[]`（含多定义）+ `unresolvedSymbolRows[]` + `tables[]` + `structure.chapters[]` + `counts` |
 | `<stem>-refs.json` | 参考文献快照（仅 md 切分入口写；重划分保留原文件） |
+| `<stem>-chunks-meta.json` | 运行元数据：`tool` / `version` / `stem` / `input` / `outDir` / `docProfile` / `logicTree` / `taskConfig` / `documentTitle` / `resources`（摘要） / `structure`（章节） / `enrichment`（调用日志） / `counts` / `files`；重划分另含 `rechunkOf` / `before` |
+
+`charLen` 只度量**原始块正文**，不含前提、符号定义等补充区；`content` 只含原文，符号定义与引用信息全部在独立字段。
+
+## 兼容性
+
+- 下游 chunks-q-factual 依赖的字段（`index`/`summary`/`charLen`/`content`/`role`/`skipGen`/`premise`/`premiseRefs`）**名称与语义不变**，新增字段为纯增量，旧代码忽略即可。
+- `premiseRefs` 仍含 `name` 与 `chunkIndex`；`chunkIndex` 为引用对象所在块号（找不到所属块时为 `null`，此时凭 `source.lineRange` 定位）。
+- 行号 `sourceRange` 为原始 md 的 1 基行号，便于人工核对；`-resources.json` 的 `lineRange` 同一坐标。
 
 ## 设置项速查
 
 | 设置 | 作用 |
 |---|---|
-| 切分最小 / 最大长度 | simple 装箱的 min / max（字符），详见「切分语义」 |
-| 上下文 tokens、预留输出 tokens、每 N 字符 1 问、字符/token | 「按上下文自动计算切分长度」的输入 |
-| 前提回溯 / 前提包上限 | 引用回溯开关；每块前提包字符上限（0 或关 = 不生成前提） |
+| 切分最小 / 最大长度 | 章内装箱的 min / max（字符），详见「切分语义」 |
+| 上下文 tokens、预留输出 tokens、每 N 字符 1 问、字符/token | 「按上下文自动计算切分长度」的输入（另有 chunks-q 8192 tokens 硬顶） |
+| 前提回溯 / 前提包上限 | 类型化引用回溯开关；每块前提字符上限（0 或关 = 不生成前提） |
+| 语义增强 / 增强调用上限 | 可选 LLM 多义符号消歧；默认关闭（关闭时零模型调用） |
 | 仅切分前 N 块 | 调试用（0 = 全部） |
 | 逐文件间隔 | 批量处理时两篇之间的等待秒数 |
-| 覆盖已存在分块文件 | 已切分的条目也重切（否则「开始处理」只跑待处理条目） |
+| 覆盖已存在分块文件 | 已切分的条目也重切 |
 
 ## CLI
 

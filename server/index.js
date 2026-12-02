@@ -233,7 +233,7 @@ async function handleApi(req, res, pathname, body) {
       effOut = outDir || path.dirname(inputPath);
     } else {
       const mdStem = path.basename(inputPath).replace(/\.md$/i, "");
-      const dirStem = /^([\w.-]+)-chunks$/.exec(path.basename(outDir || ""));
+      const dirStem = /^(.+)-chunks$/.exec(path.basename(outDir || ""));
       stem = dirStem ? dirStem[1] : mdStem;
       effOut = outDir || path.join(path.dirname(inputPath), mdStem + "-chunks");
     }
@@ -473,7 +473,7 @@ async function handleApi(req, res, pathname, body) {
       outDir = path.join(path.dirname(inputPath), inputStem + "-chunks");
       stem = inputStem;
     } else {
-      const dirStem = /^([\w.-]+)-chunks$/.exec(path.basename(outDir));
+      const dirStem = /^(.+)-chunks$/.exec(path.basename(outDir));
       if (dirStem) {
         stem = dirStem[1];
       } else {
@@ -605,12 +605,12 @@ server.on("error", (err) => {
 server.listen(PORT, () => {
   const url = `http://localhost:${PORT}`;
   console.log("");
-  console.log("  md-chunks-factual —— 教材/陈述性文献切分器（simple 小节完整优先 + 引用回溯，零 LLM）");
+  console.log("  md-chunks-factual —— 教材/陈述性文献切分器（章节优先切分 + 文献级符号资源 + 类型化引用回溯）");
   console.log("");
   console.log(`  ➜  本地访问:  ${url}`);
-  console.log(`  ➜  策略:      factual simple 模式（min ${state.settings.taskConfig.textSplitMinLength} / max ${state.settings.taskConfig.textSplitMaxLength} 字符）`);
+  console.log(`  ➜  策略:      章节优先切分（min ${state.settings.taskConfig.textSplitMinLength} / max ${state.settings.taskConfig.textSplitMaxLength} 字符；标题/符号表等文献级资源单独抽取）`);
   console.log("");
-  console.log("  全流程零 LLM。文件夹扫盘为次级扫描：成对 -chunks.md + -chunks.jsonl → 重划分任务（输出=所在文件夹）。");
+  console.log("  切分主体确定性、零 LLM；仅「语义增强」开启时才对多义符号调用模型（默认关闭）。文件夹扫盘为次级扫描：成对 -chunks.md + -chunks.jsonl → 重划分任务。");
   console.log("  下游 chunks-q-factual（默认端口 3218）扫描成对产物生成问题。按 Ctrl+C 停止服务");
   console.log("");
 });
