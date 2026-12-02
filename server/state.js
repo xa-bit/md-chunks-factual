@@ -45,6 +45,18 @@ const DEFAULT_SETTINGS = {
       enabled: true, // 引用回溯：Eq/Section/Fig/Table/Appendix 引用 → 拉回被依赖的前文片段
       maxPremiseChars: 2000, // 每块前提包字符上限
     },
+    // 每块最多附带的符号定义条数（只附块内真正用到的符号，不塞整张符号表）
+    symbolRefsMaxPerChunk: 12,
+    // 可选 LLM 语义增强（默认关闭：关闭时零模型调用；仅对多义符号消歧，不重写正文）
+    semanticEnrichment: {
+      enabled: false,
+      modelKey: "primary",
+      timeoutMs: 60000,
+      retries: 1,
+      concurrency: 2,
+      maxCalls: 30,
+      cache: true,
+    },
   },
   models: {
     primary: {

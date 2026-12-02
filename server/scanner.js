@@ -17,6 +17,7 @@ const CHUNKS_SUFFIX = "-chunks.jsonl"; // 分块结果（重划分入口 / 切�
 const CHUNKS_MD_SUFFIX = "-chunks.md"; // 分块结果人读版（成对存在才认定有效）
 const REFS_SUFFIX = "-refs.json"; // 参考文献快照
 const CHUNKS_META_SUFFIX = "-chunks-meta.json"; // 运行元数据
+const RESOURCES_SUFFIX = "-resources.json"; // 文档级资源（标题 / 符号表 / 术语表…）
 
 function listPdfNames(dir) {
   try {
@@ -166,6 +167,7 @@ function outputPaths(outDir, stem) {
     chunksMd: path.join(outDir, stem + CHUNKS_MD_SUFFIX),
     refs: path.join(outDir, stem + REFS_SUFFIX),
     meta: path.join(outDir, stem + CHUNKS_META_SUFFIX),
+    resources: path.join(outDir, stem + RESOURCES_SUFFIX),
   };
 }
 
@@ -174,6 +176,7 @@ module.exports = {
   CHUNKS_MD_SUFFIX,
   REFS_SUFFIX,
   CHUNKS_META_SUFFIX,
+  RESOURCES_SUFFIX,
   listPdfNames,
   isChunksJsonl,
   isChunksMd,

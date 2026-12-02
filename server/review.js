@@ -68,6 +68,30 @@ function demoteHeadings(content, by = 2) {
   return out.join("\n");
 }
 
+/** 符号引用 section（补充信息，独立于块正文） */
+function symbolRefsSection(c, headingLevel = "###") {
+  const refs = c.symbolRefs || [];
+  if (!refs.length) return "";
+  const lines = ["", `${headingLevel} Symbol references (${refs.length}${c.symbolRefsTruncated ? `, +${c.symbolRefsTruncated} truncated` : ""})`, ""];
+  for (const r of refs) {
+    const defs = r.definitions && r.definitions.length ? r.definitions.map((d) => d.meaning).filter(Boolean) : [r.definition || "(no definition)"];
+    const status = r.status || "resolved";
+    const occ = r.occurrences ? `, ×${r.occurrences}` : "";
+    lines.push(`- \`${r.symbol}\` — ${defs.join(" / ")} (${status}${occ}${r.resolvedBy ? `, ${r.resolvedBy}` : ""})`);
+    if (r.evidenceLlm) lines.push(`  - evidence: ${r.evidenceLlm}`);
+  }
+  return lines.join("\n");
+}
+
+/** 未解析引用 section：找不到真实对象时明确列出，不编造内容 */
+function unresolvedSection(c, headingLevel = "###") {
+  const refs = c.unresolvedRefs || [];
+  if (!refs.length) return "";
+  const lines = ["", `${headingLevel} Unresolved references (${refs.length})`, ""];
+  for (const r of refs) lines.push(`- ${r.name || r.label} — ${r.reason || "target not found"}`);
+  return lines.join("\n");
+}
+
 /** 前提包 section（分块文件用） */
 function premiseSection(c, headingLevel = "###") {
   if (!c.premise) return "";
@@ -84,6 +108,7 @@ function chunksMarkdown({ stem, inputPath, chunks, minSplitLength, maxSplitLengt
   if (minSplitLength) lines.push(`- Split params: min ${minSplitLength} / max ${maxSplitLength} chars`);
   lines.push("- " + chunks.length + " chunks in total (per-chunk question generation happens in chunks-q)");
   lines.push("- Chunk bodies are embedded as-is in Markdown (in-chunk headings demoted by 2 levels), so $..$/$$..$$ formulas, tables and superscripts render directly in preview");
+  lines.push("- Premise / symbol / unresolved reference sections are supplementary: chunk content above them is the original text, charLen measures that body only");
   lines.push("");
   lines.push("## Table of Contents");
   chunks.forEach((c) => lines.push(`${c.index}. ${chunkHeadingLine(c)}`));
@@ -94,6 +119,10 @@ function chunksMarkdown({ stem, inputPath, chunks, minSplitLength, maxSplitLengt
     lines.push(`## ${chunkHeadingLine(c)}`);
     const prem = premiseSection(c);
     if (prem) lines.push(prem);
+    const sym = symbolRefsSection(c);
+    if (sym) lines.push(sym);
+    const unres = unresolvedSection(c);
+    if (unres) lines.push(unres);
     lines.push("");
     // 直接内嵌原文而不套代码围栏：代码围栏会让预览器把 $$..$$ 当普通文本，公式无法渲染
     lines.push(demoteHeadings(c.content));
@@ -116,6 +145,8 @@ module.exports = {
   loadChunksFile,
   chunksMarkdown,
   premiseSection,
+  symbolRefsSection,
+  unresolvedSection,
   demoteHeadings,
   chunkHeadingLine,
   writeChunkFiles,

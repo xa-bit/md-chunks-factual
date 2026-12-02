@@ -1,4 +1,5 @@
 server/state.json
+server/.enrich-cache.json
 node_modules/
 *.log
 nohup.out

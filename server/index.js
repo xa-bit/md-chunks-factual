@@ -138,10 +138,12 @@ function flowDescription(settings) {
   return [
     `① 输入：教材/陈述性文献 md，或既有 <stem>-chunks.jsonl（成对 -chunks.md + -chunks.jsonl 的重划分）`,
     `② 剥离 References → 快照 -refs.json（分块与后续问题生成都不见文献表）`,
-    `③ 切分：simple 模式（小节完整优先：max 内不拆小节、小段累积至 min、超长小节内部再切；零 LLM、零角色分类；min ${t.textSplitMinLength} / max ${t.textSplitMaxLength}）`,
-    `④ 前提回溯：${d.enabled !== false ? "开" : "关"}（Eq/Sec/Fig/Table/Appendix 引用，前文+文末搜索；上限 ${d.maxPremiseChars ?? 2000} 字符/块；是否附加进 chunkContent 由 chunks-q 决定）`,
-    `⑤ 产物：-chunks.jsonl（chunks-q 输入契约，含 role/skipGen/premise；不含 GA） / -chunks.md / -refs.json / -chunks-meta.json`,
-    `⑥ 下游：chunks-q（端口 3217）读 -chunks.jsonl，按角色+数学触发分配 GA 后逐块生成问题 → q-a 生成答案`,
+    `③ 结构识别：文档标题 → 元数据；符号表/术语表/前言等文档级资源单独抽出入 -resources.json（不参与正文切分）`,
+    `④ 切分：章优先（chapter-complete-first, section-complete-second；章边界硬隔离、节整体保留、超长节内部再切 Part i/N；min ${t.textSplitMinLength} / max ${t.textSplitMaxLength}；确定性、零 LLM）`,
+    `⑤ 引用与符号：类型化索引回溯 Eq/Sec/Fig/Table/Appendix（${d.enabled !== false ? "开" : "关"}，上限 ${d.maxPremiseChars ?? 2000} 字符/块，找不到对象记 unresolved）；逐块匹配符号定义（symbolRefs）`,
+    `⑥ 可选语义增强：${t.semanticEnrichment && t.semanticEnrichment.enabled ? "开（仅多义符号消歧，带缓存/上限/失败回退）" : "关（零模型调用）"}`,
+    `⑦ 产物：-chunks.jsonl（chunks-q 输入契约，含 role/skipGen/premise + 章节/符号/未解析元数据） / -chunks.md / -resources.json / -refs.json / -chunks-meta.json`,
+    `⑧ 下游：chunks-q（端口 3217）读 -chunks.jsonl，按角色+数学触发分配 GA 后逐块生成问题 → q-a 生成答案`,
   ];
 }
 
@@ -484,6 +486,8 @@ async function handleApi(req, res, pathname, body) {
     let chunks = loadChunksFile(paths.chunks);
     let chunksFrom = "file";
     let profile = null;
+    let chunksInfo = null; // 即时重切时的结构/资源/符号信息
+    let meta = null;
     if (!chunks) {
       if (!fs.existsSync(inputPath)) {
         return sendJson(res, 400, { error: `md 文件不存在：${inputPath}，且 ${paths.chunks} 不存在（无法重建分块）` });
@@ -491,11 +495,12 @@ async function handleApi(req, res, pathname, body) {
       const computed = await computeChunks(inputPath, state.settings);
       chunks = computed.chunks;
       profile = computed.profile;
+      chunksInfo = computed;
       chunksFrom = "resplit";
     } else {
-      // 已有分块文件：从 meta.json 恢复画像（可能为空，用默认）
+      // 已有分块文件：从 meta.json 恢复画像与结构信息（可能为空，用默认）
       try {
-        const meta = JSON.parse(fs.readFileSync(paths.meta, "utf8"));
+        meta = JSON.parse(fs.readFileSync(paths.meta, "utf8"));
         profile = meta.docProfile || { docType: "factual", docLabel: "", source: "meta.json" };
       } catch {
         profile = { docType: "factual", docLabel: "", source: "default" };
@@ -520,6 +525,11 @@ async function handleApi(req, res, pathname, body) {
       chunksFrom,
       profile,
       logicTree,
+      documentTitle: (chunksInfo && chunksInfo.documentTitle) || (meta && meta.documentTitle) || "",
+      resources: (chunksInfo && chunksInfo.resources) || (meta && meta.resources && meta.resources.items) || [],
+      registrySummary: (chunksInfo && chunksInfo.registrySummary) || (meta && meta.resources && meta.resources.symbols) || null,
+      chapters: (chunksInfo && chunksInfo.chapters) || (meta && meta.structure && meta.structure.chapters) || [],
+      enrichment: (chunksInfo && chunksInfo.enrichment) || (meta && meta.enrichment) || null,
       chunksMdPath: paths.chunksMd,
       totalChunks: chunks.length,
       chunks: chunks.map((c) => ({
@@ -531,6 +541,14 @@ async function handleApi(req, res, pathname, body) {
         skipGen: !!c.skipGen,
         premise: c.premise || null,
         premiseRefs: c.premiseRefs || [],
+        documentTitle: c.documentTitle || "",
+        chapterPath: c.chapterPath || [],
+        sectionPath: c.sectionPath || [],
+        headings: c.headings || [],
+        symbolRefs: c.symbolRefs || [],
+        symbolRefsTruncated: c.symbolRefsTruncated || 0,
+        unresolvedRefs: c.unresolvedRefs || [],
+        sourceRange: c.sourceRange || null,
       })),
     });
   }
