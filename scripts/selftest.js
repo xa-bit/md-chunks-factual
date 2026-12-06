@@ -469,6 +469,156 @@ async function structuralTests() {
     }
   }
 
+  console.log("== 回归 K：无标题前言 / 隐形章 / 均衡切分 / 单行 HTML 符号表 ==");
+  // K1：目录列出 Preface 且第 1 章标记（### 1.1）之前存在无标题正文 → 前置资源，不进块
+  // K2：正文缺 "## Results" 章标题，### 3.1 直接跟在 2.x 之后 → 按目录补出第 3 章边界
+  const K_MD = [
+    "# Book",
+    "",
+    "## Contents",
+    "",
+    "## Preface xii",
+    "",
+    "## 1. Introduction 1",
+    "",
+    "1.1 Scope 1",
+    "",
+    "## 2. Methods 5",
+    "",
+    "2.1 Data 5",
+    "",
+    "## 3. Results 9",
+    "",
+    "3.1 Analysis 9",
+    "",
+    "## List of Symbols and Definitions",
+    "",
+    '<table><tr><td> $a$ </td><td>absorptivity</td></tr><tr><td rowspan="2"> $c$ </td><td>speed of light</td></tr><tr><td>specific heat</td></tr></table>',
+    "",
+    "PREFACEPARA " + words(30, "this book presents the preface"),
+    "",
+    "### 1.1 SCOPE",
+    "",
+    "CH1BODY " + words(40, "chapter one scope"),
+    "",
+    "## Methods",
+    "",
+    "### 2.1 DATA",
+    "",
+    "CH2BODY " + words(40, "chapter two data"),
+    "",
+    "### 3.1 ANALYSIS",
+    "",
+    "CH3BODY " + words(40, "chapter three analysis"),
+    "",
+  ].join("\n");
+  const K = await analyzeDocument({ body: K_MD, settings: settingsFor({ textSplitMinLength: 200, textSplitMaxLength: 5000 }), log: () => {} });
+  check("K1 无标题前言识别为 preface 资源", K.resources.some((r) => r.kind === "preface" && r.content.includes("PREFACEPARA")), K.resources.map((r) => r.kind));
+  check("K1 前言不进入正文块", K.chunks.every((c) => !c.content.includes("PREFACEPARA")));
+  check("K1 首块从 1.1 正文开始", K.chunks[0].content.startsWith("### 1.1 SCOPE"), K.chunks[0].content.slice(0, 40));
+  check("K2 隐形章 Results 被补出", K.chapters.some((c) => /Results/.test(c.title)), K.chapters.map((c) => c.title));
+  check("K2 第 3 章内容归属正确且不混章", K.chunks.some((c) => c.content.includes("CH3BODY") && (c.chapterPath || []).join(">").includes("Results")) && K.chunks.every((c) => !(c.content.includes("CH2BODY") && c.content.includes("CH3BODY"))));
+  // K4：单行 HTML 符号表逐 <tr> 解析；rowspan 续行并入上一符号
+  const symC = K.registry.symbols.find((s) => s.base === "c");
+  check("K4 单行 HTML 表格逐行解析（a→absorptivity）", K.registry.symbols.some((s) => s.base === "a" && s.definitions.some((d) => /absorptivity/.test(d.meaning))));
+  check("K4 rowspan 续行并入上一符号（c 有两条定义）", !!symC && symC.definitions.some((d) => /speed of light/.test(d.meaning)) && symC.definitions.some((d) => /specific heat/.test(d.meaning)), symC && JSON.stringify(symC.definitions));
+
+  // K3：超长小节均衡切分——贪心余尾 < min 时按块数均摊，消除短尾 Part
+  const K3_MD = `# Balanced\n\n## 1. A\n\n### 1.1 B\n\n${words(73, "balanced split paragraph sentence")}\n`;
+  const K3 = await analyzeDocument({ body: K3_MD, settings: settingsFor({ textSplitMinLength: 1500, textSplitMaxLength: 2000 }), log: () => {} });
+  const k3parts = K3.chunks.filter((c) => c.content.includes("sentence"));
+  check("K3 超长小节被切成多块", k3parts.length >= 2, k3parts.map((c) => c.charLen));
+  check("K3 均衡切分：无 < min 短尾块", k3parts.every((c) => c.charLen >= 1500), k3parts.map((c) => c.charLen));
+  check("K3 切分不丢字（句数一致）", (K3_MD.match(/sentence \d+\./g) || []).length === k3parts.map((c) => c.content).join("\n").match(/sentence \d+\./g).length);
+
+  console.log("== 回归 L：压平书归组（numbering）+ 章内规划式划分 ==");
+  // L1：多级编号冒号标题按顶层数字归大章；单数字/无编号标题并入当前章；附录字母推断；大章硬边界
+  const L1_MD = [
+    "# Flat Book",
+    "",
+    "## 1.1: First section of chapter one",
+    "",
+    words(30, "chapter one alpha section"),
+    "",
+    "## 1.2: Second section",
+    "",
+    words(30, "chapter one bravo section"),
+    "",
+    "## Intermezzo 1.A A short interlude",
+    "",
+    words(10, "intermezzo note short"),
+    "",
+    "## 2.1: Chapter two opener",
+    "",
+    words(30, "chapter two alpha section"),
+    "",
+    "## 12.1: B.1- Appendix scale comparison",
+    "",
+    words(10, "appendix b one scale"),
+    "",
+    "## 12.2: B.2- Appendix periodic results",
+    "",
+    words(10, "appendix b two periodic"),
+    "",
+  ].join("\n");
+  const L1 = await analyzeDocument({ body: L1_MD, settings: settingsFor({ textSplitMinLength: 300, textSplitMaxLength: 5000 }), log: () => {} });
+  const L1Chapters = [...new Set(L1.chunks.map((c) => (c.chapterPath || []).join(">")))];
+  check("L1 大章归组：3 个大章（Appendix B 由组内字母推断）", L1Chapters.length === 3 && L1Chapters.includes("Appendix B") && L1Chapters.some((c) => /Chapter 1|1\.1/.test(c)), L1Chapters);
+  check("L1 无编号 Intermezzo 并入当前大章（不单独成章）", L1.chunks.some((c) => c.content.includes("Intermezzo 1.A") && c.content.includes("chapter one")) && L1.chunks.every((c) => (c.headings || []).some((h) => /Intermezzo/.test(h)) === c.content.includes("intermezzo note"), JSON.stringify(L1.chapters.map((c) => c.title))));
+  check("L1 大章硬边界：无块混跨章 1 与章 2 正文", L1.chunks.every((c) => !(c.content.includes("chapter one") && c.content.includes("chapter two"))));
+  check("L1 附录 B 两节同块（跨节归组，章内规划）", L1.chunks.some((c) => c.content.includes("appendix b one") && c.content.includes("appendix b two")));
+
+  // L2：章内规划式划分——块数 = ceil(L/max)（尽量长），均衡分配（无极端短尾），跨节合并
+  const secText = () => words(55, "planned section sentence"); // ≈ 2000+ 字符
+  const L2_MD = [
+    "# Plan Book",
+    "",
+    "## 3.1: Alpha",
+    "",
+    secText(),
+    "",
+    "## 3.2: Bravo",
+    "",
+    secText(),
+    "",
+    "## 3.3: Charlie",
+    "",
+    secText(),
+    "",
+  ].join("\n");
+  const L2 = await analyzeDocument({ body: L2_MD, settings: settingsFor({ textSplitMinLength: 1000, textSplitMaxLength: 5000 }), log: () => {} });
+  check("L2 章内规划：3 节 ≈6000 字符（max 5000）→ 2 块而非 3 块", L2.chunks.length === 2, L2.chunks.map((c) => c.charLen));
+  check("L2 规划均衡：两块都 ≥ min 且都在 max 内", L2.chunks.every((c) => c.charLen >= 1000 && c.charLen <= 5000), L2.chunks.map((c) => c.charLen));
+  check("L2 跨节块：首块混多节内容（章内允许跨节）", (L2.chunks[0].headings || []).length >= 2);
+  check("L2 全文无丢失", L2.chunks.map((c) => c.content).join("").includes("Alpha") && L2.chunks.map((c) => c.content).join("").includes("Charlie"));
+
+  // L3：清洗产物把首个小节误提升为 H1（孤立顶层标题）→ 结构层级自动下移，大章归组不受污染
+  const L3_MD = [
+    "# Flat Book",
+    "",
+    "# 1.2.1: What is flat engineering?",
+    "",
+    words(20, "first section promoted heading"),
+    "",
+    "## 1.2.2: Position of the discipline",
+    "",
+    words(20, "second section body text"),
+    "",
+    "## 1.4.1: Overview of problems",
+    "",
+    words(20, "third section body text"),
+    "",
+    "## 2.1: Next chapter opener",
+    "",
+    words(20, "chapter two body text"),
+    "",
+  ].join("\n");
+  const L3 = await analyzeDocument({ body: L3_MD, settings: settingsFor({ textSplitMinLength: 300, textSplitMaxLength: 5000 }), log: () => {} });
+  const L3Chapters = [...new Set(L3.chunks.map((c) => (c.chapterPath || []).join(">")))];
+  check("L3 孤立 H1（首个小节）不吞全书：仍归出 2 个大章", L3Chapters.length === 2, L3Chapters);
+  check("L3 H1 正文并入第一章（内容无丢失）", L3.chunks.some((c) => c.content.includes("first section promoted heading") && c.content.includes("second section body text")));
+  check("L3 大章硬边界：无块混跨章 1 与章 2 正文", L3.chunks.every((c) => !((c.content.includes("second section body text") || c.content.includes("first section promoted heading")) && c.content.includes("chapter two body text"))));
+
   console.log("== 回归 I/J：可选 LLM 增强 ==");
   const I_MD = `# Doc\n\n## List of Symbols and Definitions\n\n| f | (1) Coriolis parameter; (2) frequency |\n\n## 1 Intro\n\nThe term $f$ appears here. ${words(20, "intro")}\n`;
   const ISettings = settingsFor();
@@ -512,9 +662,263 @@ async function structuralTests() {
   fs.rmSync(cachePath + ".fail", { force: true });
 }
 
+// ---------------------------------------------------------------------------
+// 知识提取（自 chunks-q-factual 迁移的 Stage 1）：单测 + mock LLM 集成 + 回归
+// 全程离线：LLM 调用通过 callModel 注入 mock，不需要真实 API Key。
+// ---------------------------------------------------------------------------
+const knowledge = require("../server/knowledge");
+const kpipe = require("../server/knowledge-pipeline");
+
+const KN_VALID_INVENTORY = JSON.stringify({
+  chunk_overview: { main_purpose: "Explain air-sea CO2 flux.", scope: "air-sea interface", main_topics: ["CO2 flux", "transfer velocity"] },
+  knowledge_inventory: [
+    {
+      id: "K1",
+      proposition: "The CO2 flux across the air-sea interface is proportional to the product of the gas transfer velocity and the partial pressure difference.",
+      knowledge_type: "quantitative_relationship",
+      scientific_significance: "high",
+      generalizability: "general",
+      quantitative_status: "formula_based",
+      independent_value: true,
+      source_evidence: ["proportional to the product of the gas transfer velocity"],
+      key_entities: ["CO2"],
+      key_variables: ["k"],
+      key_processes: ["gas exchange"],
+    },
+    {
+      id: "K2",
+      proposition: "Field studies report transfer velocities of 10-20 cm per hour at wind speeds above 10 m/s.",
+      knowledge_type: "empirical_finding",
+      scientific_significance: "medium",
+      generalizability: "typical_empirical",
+      quantitative_status: "quantitative",
+      independent_value: false,
+      source_evidence: ["transfer velocities of 10-20 cm per hour at wind speeds above 10 m/s"],
+      key_entities: [],
+      key_variables: [],
+      key_processes: [],
+    },
+  ],
+  knowledge_relations: [
+    { source: "K1", target: "K2", relation_type: "quantitative", direction: "A_TO_B", relationship: "Empirical ranges constrain the flux formula.", evidence: ["10-20 cm per hour"] },
+  ],
+});
+
+const KN_CHUNK = {
+  index: 1,
+  summary: "CO2 flux > 3.2 Exchange",
+  charLen: 0,
+  content: "## 3.2 Air-sea CO2 exchange\n\nThe CO2 flux across the air-sea interface is proportional to the product of the gas transfer velocity and the partial pressure difference. Field studies report transfer velocities of 10-20 cm per hour at wind speeds above 10 m/s.",
+  role: "other",
+  skipGen: false,
+  chapterPath: ["3.2 Air-sea CO2 exchange"],
+  sectionPath: [],
+  headings: [],
+  part: null,
+  documentTitle: "Selftest Book of Climate",
+};
+KN_CHUNK.charLen = KN_CHUNK.content.length;
+
+function knSettings(overrides = {}) {
+  const s = sanitizeSettings({});
+  s.taskConfig.knowledgeExtraction = { enabled: true, modelKey: "primary", knowledgePointLength: 2000, timeoutMs: 5000, retries: 0, concurrency: 1, cache: true, prompt: "", ...overrides };
+  s.models = { primary: { endpoint: "http://127.0.0.1:9/v1", apiKey: "", modelId: "mock-model", modelName: "mock", temperature: 0.5, maxTokens: 2048 } };
+  return s;
+}
+
+/** 预检 mock：管线默认会做模型服务预检（自源项目迁移），测试注入跳过真实网络 */
+const knPreflight = async () => ({ ok: true, detail: "mock preflight" });
+
+async function knowledgeTests() {
+  console.log("\n== 知识提取：配额（字符 → 知识点软引导） ==");
+  const qs = knSettings();
+  check("配额：round(charLen / knowledgePointLength)", knowledge.knowledgeQuotaFor(4000, qs) === 2 && knowledge.knowledgeQuotaFor(1000, qs) === 1 && knowledge.knowledgeQuotaFor(2500, qs) === 1);
+  check("配额：钳制在 [1, 20]（0 字符 → 1；超长 → 20）", knowledge.knowledgeQuotaFor(0, qs) === 1 && knowledge.knowledgeQuotaFor(10 ** 9, qs) === 20);
+  check("配额：knowledgePointLength 可配置", knowledge.knowledgeQuotaFor(2000, knSettings({ knowledgePointLength: 500 })) === 4);
+  const qsLegacy = sanitizeSettings({});
+  check("配额：未配置时默认 2000（与源项目实际配置一致）", knowledge.knowledgeQuotaFor(4000, qsLegacy) === 2 && knowledge.knowledgeQuotaFor(4000, { taskConfig: {} }) === 2);
+
+  console.log("== 知识提取：提示词构造与版本 ==");
+  const prompt = knowledge.buildKnowledgePrompt({ text: "CHUNK_TEXT_HERE", quota: 3 });
+  check("提示词：{{number}}/{{text}} 注入（占位符不残留）", prompt.includes("approximately 3.") && prompt.includes("## Text to Analyze:\nCHUNK_TEXT_HERE") && !prompt.includes("{{number}}") && !prompt.includes("{{text}}"));
+  check("提示词：迁移自 chunks-q-factual 的 10 个必备区块齐全", ["Chunk Overview", "Knowledge Point Extraction", "Knowledge Point Granularity", "Scientific Meaning Preservation", "Scientific Value Assessment", "Knowledge Relationships", "Extraction Quota", "Output Format", "Output Validation", "Generalizability"].every((s) => KNOWLEDGE_ANALYSIS_SNIPPETS(s, prompt)));
+  check("提示词：知识字段保留（id/proposition/类型/显著性/普适性/定量/独立价值/证据/锚点）", ["knowledge_type", "scientific_significance", "generalizability", "quantitative_status", "independent_value", "source_evidence", "key_entities", "key_variables", "key_processes"].every((f) => prompt.includes(f)));
+  check("提示词：设置覆盖生效且哈希随之变化", knowledge.promptHash("AAA") !== knowledge.promptHash("BBB") && knowledge.effectiveKnowledgePrompt(knSettings({ prompt: "OVERRIDE-PROMPT" })) === "OVERRIDE-PROMPT" && knowledge.effectiveKnowledgePrompt(knSettings()) === knowledge.KNOWLEDGE_ANALYSIS_PROMPT_EN);
+
+  console.log("== 知识提取：Stage 1 输出校验 ==");
+  const invLog = [];
+  const inv = knowledge.normalizeInventory(JSON.parse(KN_VALID_INVENTORY), { log: (m) => invLog.push(m), text: KN_CHUNK.content });
+  check("校验：合法清单 → 2 知识点 + 1 关系 + 概览", inv.points.length === 2 && inv.relations.length === 1 && inv.overview.mainPurpose.includes("CO2 flux"));
+  check("校验：字段规范化为 camelCase 且证据逐字保留", inv.points[0].knowledgeType === "quantitative_relationship" && inv.points[0].sourceEvidence.length === 1 && inv.points[1].generalizability === "typical_empirical");
+  check("校验：关系保留 source/target/relationship/relationType/direction/evidence", inv.relations[0].source === "K1" && inv.relations[0].target === "K2" && inv.relations[0].relationType === "quantitative" && inv.relations[0].direction === "A_TO_B");
+  const bad = knowledge.normalizeInventory(
+    {
+      chunk_overview: {},
+      knowledge_inventory: [
+        { id: "K1", proposition: "ok", knowledge_type: "bogus_type", scientific_significance: "high", generalizability: "general", quantitative_status: "qualitative" },
+        { id: "K1", proposition: "duplicate id" },
+        { proposition: "no id" },
+        "not-an-object",
+      ],
+      knowledge_relations: [{ source: "KX", target: "K1", relationship: "dangling" }],
+    },
+    { text: "ok" }
+  );
+  check("校验：无效枚举回退默认值（非法 knowledge_type → fact；合法值原样保留）", bad.points.length === 1 && bad.points[0].knowledgeType === "fact" && bad.points[0].scientificSignificance === "high" && bad.points[0].quantitativeStatus === "qualitative");
+  check("校验：重复 id / 缺 id / 非对象条目剔除并记录", bad.dropped.length >= 3 && bad.dropped.some((d) => d.includes("重复 id")) && bad.dropped.some((d) => d.includes("缺 id")));
+  check("校验：引用不存在知识 ID 的关系剔除", bad.relations.length === 0 && bad.dropped.some((d) => d.includes("不存在的知识 ID")));
+  const ev = knowledge.normalizeInventory(
+    { knowledge_inventory: [{ id: "K1", proposition: "p", source_evidence: ["exact match", "NOT IN TEXT", "  exact   match  "] }] },
+    { text: "this has an exact match inside" }
+  );
+  check("校验：source_evidence 逐字匹配过滤（保留匹配、丢弃未命中）", ev.points[0].sourceEvidence.length === 2 && ev.dropped.some((d) => d.includes("未逐字匹配")));
+  check("校验：缺 knowledge_inventory 数组报错", (() => { try { knowledge.normalizeInventory({ foo: 1 }); return false; } catch (e) { return /knowledge_inventory/.test(e.message); } })());
+  check("校验：空条目清单报错（不可静默通过）", (() => { try { knowledge.normalizeInventory({ knowledge_inventory: [] }); return false; } catch { return true; } })());
+
+  console.log("== 知识提取：单块提取（mock LLM，含围栏 JSON 与阶段内重试） ==");
+  let knCalls = 0;
+  const fencedMock = async () => {
+    knCalls++;
+    if (knCalls === 1) return "```json\n" + KN_VALID_INVENTORY + "\n```"; // 首次带围栏
+    return "前置噪声 {\"unexpected\":true} 尾部"; // 二次输出不可解析 → 阶段内重试后失败
+  };
+  const ex1 = await knowledge.extractKnowledgeForChunk({ chunk: KN_CHUNK, settings: knSettings({ retries: 0 }), callModel: fencedMock, log: () => {} });
+  check("单块提取：围栏 JSON 可解析（```json 容忍）", ex1.inventory.points.length === 2 && ex1.quota === 1);
+  check("单块提取：max_tokens 自动提升（估算输出 + 700）", knowledge.stageMaxTokens({ maxTokens: 2048 }, 3000) === 3700 && knowledge.stageMaxTokens({ maxTokens: 65536 }, 3000) === 65536);
+  let failCalls = 0;
+  try {
+    await knowledge.extractKnowledgeForChunk({ chunk: KN_CHUNK, settings: knSettings({ retries: 0 }), callModel: async () => { failCalls++; return "无法解析的输出"; }, log: () => {} });
+    check("单块提取：不可解析输出应失败", false);
+  } catch {
+    check("单块提取：不可解析输出阶段内重试 2 次后失败", failCalls === 2, failCalls);
+  }
+
+  console.log("== 知识提取：缓存键与文件名 ==");
+  const ck1 = kpipe.cacheKeyFor({ contentHash: "h1", promptHash: "p1", modelId: "m1", knowledgePointLength: 2000, temperature: 0.5 });
+  const ck2 = kpipe.cacheKeyFor({ contentHash: "h2", promptHash: "p1", modelId: "m1", knowledgePointLength: 2000, temperature: 0.5 });
+  const ck3 = kpipe.cacheKeyFor({ contentHash: "h1", promptHash: "p2", modelId: "m1", knowledgePointLength: 2000, temperature: 0.5 });
+  const ck4 = kpipe.cacheKeyFor({ contentHash: "h1", promptHash: "p1", modelId: "m2", knowledgePointLength: 2000, temperature: 0.5 });
+  const ck5 = kpipe.cacheKeyFor({ contentHash: "h1", promptHash: "p1", modelId: "m1", knowledgePointLength: 1000, temperature: 0.5 });
+  check("缓存键：内容/提示词/模型/配额任一变化 → 键变化", ck1 !== ck2 && ck1 !== ck3 && ck1 !== ck4 && ck1 !== ck5);
+  check("缓存键：同参数 → 键稳定", ck1 === kpipe.cacheKeyFor({ contentHash: "h1", promptHash: "p1", modelId: "m1", knowledgePointLength: 2000, temperature: 0.5 }));
+  check("缓存文件名：内容哈希 + 版本（内容变化 → 新文件名）", kpipe.knowledgeCacheFileName(3, "abcd1234x") === "knowledge-3-abcd1234-knowledge-v1.json" && kpipe.knowledgeCacheFileName(3, "zzzz9999x") !== kpipe.knowledgeCacheFileName(3, "abcd1234x"));
+
+  console.log("== 知识提取：输出布局（保存目录根 = 最终 jsonl；子目录 = 过程量） ==");
+  check("保存目录解析：<stem>-chunks/ → 其所在目录", kpipe.resolveKnowledgeSaveDir("/data/book/doc-chunks", "doc") === "/data/book" && kpipe.resolveKnowledgeSaveDir("/data/book", "doc") === "/data/book");
+  const kp = kpipe.knowledgePaths("/data/book", "doc");
+  check("产物路径：最终 jsonl 直接在保存目录，过程量子目录 <stem>-knowledge/", kp.final === "/data/book/doc-knowledge.jsonl" && kp.partsDir === "/data/book/doc-knowledge");
+  const rowSec = kpipe.sectionsOf(KN_CHUNK);
+  check("sections：涵盖章节（chapter/sectionPath/headings/part）", rowSec.chapter === "3.2 Air-sea CO2 exchange" && Array.isArray(rowSec.sectionPath) && rowSec.part === null);
+
+  console.log("== 知识提取：端到端（mock LLM；成功/失败/缓存/续跑） ==");
+  const knDir = fs.mkdtempSync(path.join(os.tmpdir(), "mdcf-kn-selftest-"));
+  const knChunks = [
+    { ...KN_CHUNK, index: 1 },
+    { ...KN_CHUNK, index: 2, content: KN_CHUNK.content + " tail-words-two", summary: "CO2 flux > 3.2 Part 2/2", documentTitle: "Selftest Book of Climate" },
+    { index: 3, summary: "empty", charLen: 0, content: "", role: "other", skipGen: true, chapterPath: [], sectionPath: [], headings: [], part: null, documentTitle: "Selftest Book of Climate" },
+  ];
+  const knS = knSettings();
+  let e2eCalls = 0;
+  const { recordUsage } = require("../server/llm");
+  const e2eMock = async (cfg, prompt, opts) => {
+    e2eCalls++;
+    if (String(prompt).includes("tail-words-two")) throw new Error("mock chunk-2 failure");
+    // 模拟真实客户端契约：成功响应后按 stage 记录用量（tokens 缺 byStage 时在此暴露）
+    recordUsage(opts.tokens, opts.stage, { prompt_tokens: 120, completion_tokens: 60, total_tokens: 180 }, "stop");
+    return KN_VALID_INVENTORY;
+  };
+  const r1 = await kpipe.runKnowledgeForChunks({ chunks: knChunks, stem: "kn-doc", saveDir: knDir, settings: knS, documentTitle: "Selftest Book of Climate", callModel: e2eMock, preflight: knPreflight, force: true });
+  const knPaths = kpipe.knowledgePaths(knDir, "kn-doc");
+  check("端到端：最终 jsonl 直接落保存目录，过程量子目录齐全", fs.existsSync(knPaths.final) && ["manifest.json", "extraction-stats.json", "extraction-audit.md", "relations.jsonl"].every((f) => fs.existsSync(path.join(knPaths.partsDir, f))));
+  const knRows = kpipe.loadKnowledgeFile(knPaths.final);
+  check("端到端：最终行含 textbook/编号（阿拉伯数字）/章节/知识点", knRows.length === 3 && knRows[0].textbook === "Selftest Book of Climate" && knRows[0].chunkIndex === 1 && knRows[0].chunkId === "chunk-001" && knRows[0].sections.chapter.includes("3.2") && knRows[0].knowledge.length === 2);
+  check("端到端：失败块不中断整篇（标记 failed + 错误信息，不写缓存）", knRows[1].extractionStatus === "failed" && knRows[1].knowledge.length === 0 && /mock chunk-2 failure/.test(knRows[1].extractionError || ""));
+  check("端到端：空正文/skipGen 块标记 skipped", knRows[2].extractionStatus === "skipped" && knRows[2].knowledge.length === 0);
+  check("端到端：统计（成功 1 / 失败 1 / 跳过 1 / 知识点 2 / 关系 1）", r1.stats.success === 1 && r1.stats.failed === 1 && r1.stats.skipped === 1 && r1.stats.knowledgePoints === 2 && r1.stats.relations === 1);
+  // 部分块重跑：最终 jsonl 合并写（其他块的既有结果保留，本次块覆盖）
+  const partDir = fs.mkdtempSync(path.join(os.tmpdir(), "mdcf-kn-part-"));
+  const partS = knSettings();
+  let partCalls = 0;
+  const partMock = async (cfg, prompt, opts) => { partCalls++; recordUsage(opts.tokens, opts.stage, { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }, "stop"); return KN_VALID_INVENTORY; };
+  await kpipe.runKnowledgeForChunks({ chunks: [knChunks[0]], stem: "kn-part", saveDir: partDir, settings: partS, documentTitle: "T", callModel: partMock, preflight: knPreflight, force: true });
+  const after1 = kpipe.loadKnowledgeFile(kpipe.knowledgePaths(partDir, "kn-part").final).length;
+  await kpipe.runKnowledgeForChunks({ chunks: [knChunks[1]], stem: "kn-part", saveDir: partDir, settings: partS, documentTitle: "T", callModel: partMock, preflight: knPreflight, force: true });
+  const after2rows = kpipe.loadKnowledgeFile(kpipe.knowledgePaths(partDir, "kn-part").final);
+  check("合并写：逐块重跑不覆盖其他块结果（1 行 → 2 行）", after1 === 1 && after2rows.length === 2 && after2rows.every((r) => r.extractionStatus === "success"), { after1, after2: after2rows.length });
+  fs.rmSync(partDir, { recursive: true, force: true });
+  const man = JSON.parse(fs.readFileSync(path.join(knPaths.partsDir, "manifest.json"), "utf8"));
+  check("manifest：文档身份/模型/提示词版本/计数，且不含 API Key", man.documentId === "kn-doc" && man.textbook === "Selftest Book of Climate" && man.model.modelId === "mock-model" && man.prompt.version === knowledge.KNOWLEDGE_PROMPT_VERSION && man.extraction.success === 1 && !JSON.stringify(man).includes("apiKey"));
+  const statsFile = JSON.parse(fs.readFileSync(path.join(knPaths.partsDir, "extraction-stats.json"), "utf8"));
+  check("stats：按类型/显著性/普适性/定量分桶 + token 用量", statsFile.byKnowledgeType.quantitative_relationship === 1 && statsFile.byKnowledgeType.empirical_finding === 1 && statsFile.byScientificSignificance.high === 1 && statsFile.byGeneralizability.general === 1 && statsFile.byQuantitativeStatus.formula_based === 1 && typeof statsFile.tokens.totalTokens === "number");
+  const relText = fs.readFileSync(path.join(knPaths.partsDir, "relations.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  check("relations.jsonl：关系带所属块上下文（scope=within_chunk）", relText.length === 1 && relText[0].documentId === "kn-doc" && relText[0].chunkIndex === 1 && relText[0].scope === "within_chunk" && relText[0].source === "K1");
+  const auditMd = fs.readFileSync(path.join(knPaths.partsDir, "extraction-audit.md"), "utf8");
+  check("audit：逐块记录配额/状态/token，且不含 API Key", auditMd.includes("| 1 |") && auditMd.includes("failed") && !auditMd.includes("apiKey"));
+
+  console.log("== 知识提取：缓存复用与失效（回归） ==");
+  const callsBefore = e2eCalls;
+  const r2 = await kpipe.runKnowledgeForChunks({ chunks: knChunks, stem: "kn-doc", saveDir: knDir, settings: knS, documentTitle: "Selftest Book of Climate", callModel: e2eMock, preflight: knPreflight });
+  check("缓存复用：成功块零调用，仅失败块重试（阶段内 2 次）", e2eCalls - callsBefore === 2 && r2.stats.cacheHits === 1, { delta: e2eCalls - callsBefore, hits: r2.stats.cacheHits });
+  const r3 = await kpipe.runKnowledgeForChunks({ chunks: knChunks, stem: "kn-doc", saveDir: knDir, settings: knS, documentTitle: "Selftest Book of Climate", callModel: e2eMock, preflight: knPreflight, force: true });
+  check("force：忽略缓存重新提取（全部块调用）", r3.stats.cacheHits === 0);
+  const knChunksEdited = knChunks.map((c) => (c.index === 1 ? { ...c, content: c.content + " edited-content-xyz", charLen: c.charLen + 18 } : c));
+  const callsBeforeEdit = e2eCalls;
+  await kpipe.runKnowledgeForChunks({ chunks: knChunksEdited, stem: "kn-doc", saveDir: knDir, settings: knS, documentTitle: "Selftest Book of Climate", callModel: e2eMock, preflight: knPreflight });
+  // 块1 内容变化 → 重新提取（1 次调用）；块2 失败块每轮重试（阶段内 2 次）
+  check("缓存失效：块内容变化 → 该块重新提取", e2eCalls - callsBeforeEdit === 3, { delta: e2eCalls - callsBeforeEdit });
+  const knSPrompt = knSettings({ prompt: knowledge.KNOWLEDGE_ANALYSIS_PROMPT_EN + "\n<!-- edited -->" });
+  const callsBeforePrompt = e2eCalls;
+  await kpipe.runKnowledgeForChunks({ chunks: knChunksEdited, stem: "kn-doc", saveDir: knDir, settings: knSPrompt, documentTitle: "Selftest Book of Climate", callModel: e2eMock, preflight: knPreflight });
+  // 提示词变化 → 块1 缓存失配重提取（1）+ 失败块2 重试（2）
+  check("缓存失效：提示词变化 → 重新提取", e2eCalls - callsBeforePrompt === 3, { delta: e2eCalls - callsBeforePrompt });
+  const callsBeforeModel = e2eCalls;
+  const knSModel = knSettings();
+  knSModel.models.primary.modelId = "another-model";
+  await kpipe.runKnowledgeForChunks({ chunks: knChunksEdited, stem: "kn-doc", saveDir: knDir, settings: knSModel, documentTitle: "Selftest Book of Climate", callModel: e2eMock, preflight: knPreflight });
+  // 模型变化 → 块1 缓存失配重提取（1）+ 失败块2 重试（2）
+  check("缓存失效：模型变化 → 重新提取", e2eCalls - callsBeforeModel === 3, { delta: e2eCalls - callsBeforeModel });
+
+  console.log("== 知识提取：从既有 -chunks.jsonl 独立运行（不重跑切分） ==");
+  const docDir = path.join(knDir, "kn-doc2-chunks");
+  fs.mkdirSync(docDir, { recursive: true });
+  const docPaths = outputPaths(docDir, "kn-doc2");
+  review.writeChunkFiles(docPaths, "kn-doc2", knChunks.filter((c) => c.index !== 3), { inputPath: "x.md" });
+  let docCalls = 0;
+  const rDoc = await kpipe.runKnowledgeForDocument({ chunksPath: docPaths.chunks, settings: knSettings(), callModel: async () => { docCalls++; return KN_VALID_INVENTORY; }, preflight: knPreflight });
+  // 两块均提取成功（各 1 次调用）；textbook 取 chunk 行携带的 documentTitle
+  check("独立运行：读取既有分块产物并提取（textbook 取 documentTitle；保存目录 = chunks 目录所在目录）", rDoc.stem === "kn-doc2" && rDoc.rows[0].textbook === "Selftest Book of Climate" && rDoc.paths.final === path.join(knDir, "kn-doc2-knowledge.jsonl") && docCalls === 2 && rDoc.stats.success === 2 && rDoc.stats.failed === 0, { docCalls, failed: rDoc.stats.failed, textbook: rDoc.rows[0].textbook });
+  check("独立运行：切分产物未被改动（-chunks.jsonl 原样）", review.loadChunksFile(docPaths.chunks).length === 2);
+
+  console.log("== 知识提取：回归（默认关闭、提取失败不影响分块） ==");
+  const sDefault = sanitizeSettings({});
+  check("回归：默认设置下知识提取关闭（零模型调用）", sDefault.taskConfig.knowledgeExtraction.enabled === false);
+  check("回归：旧 state.json（无 knowledgeExtraction 键）合并后补全默认值且不丢已有设置", (() => {
+    const merged = sanitizeSettings({ taskConfig: { textSplitMinLength: 1800 } });
+    return merged.taskConfig.textSplitMinLength === 1800 && merged.taskConfig.knowledgeExtraction.knowledgePointLength === 2000 && merged.taskConfig.semanticEnrichment.enabled === false;
+  })());
+  const brokenMock = async () => { throw new Error("model down"); };
+  const rBroken = await kpipe.runKnowledgeForChunks({ chunks: [knChunks[0]], stem: "kn-broken", saveDir: knDir, settings: knSettings(), callModel: brokenMock, preflight: knPreflight });
+  check("回归：模型全挂 → 全部块标记 failed 且最终 jsonl 仍写出（可重跑）", rBroken.stats.failed === 1 && kpipe.loadKnowledgeFile(kpipe.knowledgePaths(knDir, "kn-broken").final)[0].extractionStatus === "failed");
+  try {
+    await kpipe.runKnowledgeForChunks({ chunks: [knChunks[0]], stem: "kn-preflight", saveDir: knDir, settings: knSettings(), callModel: brokenMock, preflight: async () => ({ ok: false, detail: "service down" }) });
+    check("预检：模型服务预检失败应拦住整篇", false);
+  } catch (e) {
+    check("预检：模型服务预检失败 → 明确报错拦住（不逐块失败）", /预检失败/.test(e.message) && /service down/.test(e.message), e.message);
+  }
+  check("回归：切分核心不受知识模块影响（analyzeDocument 仍零知识依赖）", typeof require("../server/docpipe").analyzeDocument === "function");
+
+  fs.rmSync(knDir, { recursive: true, force: true });
+}
+
+/** 小工具：snippet 是否在文本中（宽松空白匹配） */
+function KNOWLEDGE_ANALYSIS_SNIPPETS(snippet, text) {
+  return text.includes(snippet);
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 factualTests()
   .then(() => structuralTests())
+  .then(() => knowledgeTests())
   .then(() => {
   console.log(`\n结果: ${passed} 通过, ${failed} 失败`);
   process.exit(failed ? 1 : 0);

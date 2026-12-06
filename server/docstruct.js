@@ -14,11 +14,12 @@
 
 const { splitLines, scanHeadings, spanEnd } = require("./mdlines");
 
-/** 章节标题：阿拉伯数字编号 / Chapter N / Appendix X（1.1 这种小节编号不算章节） */
+/** 章节标题：阿拉伯数字编号 / Chapter N / Appendix X / 第 N 章（1.1 这种小节编号不算章节） */
 const CHAPTER_PATTERNS = [
   /^chapter\s+(\d+|[ivxlcdm]+)\b/i,
   /^appendix\s+([a-z]|\d+)\b/i,
   /^(\d{1,2})\.?\s+\S/,
+  /^第\s*\d{1,3}\s*章\b/,
 ];
 
 function isChapterTitle(title) {
@@ -62,18 +63,35 @@ function isTocLine(line) {
 }
 
 /**
- * 无标题目录识别：文首出现"标题 ...... 页码"点线行时，向下扩展连续的目录行，
- * 直到出现正文/资源标题（不带页码）或表格行。目录条目里的 `## 1. Introduction 1`
- * 不是真章节，必须整段剔除，否则会被当成章、把正文结构搅乱。
+ * 无标题目录识别（区域级）：先在文首找目录"锚点"——点线页码行，或 Contents /
+ * Table of Contents 标题；再向下扩展连续的目录条目行。扩展允许 1 行的间隔容错
+ * （目录条目被 MinerU 拆成多行 / 个别条目无页码时不至于提前终止），但遇到长散文
+ * 段落（正文）或连续 2 行不符合目录特征即停止。
+ * 目录条目里的 `## 1. Introduction 1` 不是真章节，必须整段剔除，否则会被当成章、
+ * 把正文结构搅乱。
  * @returns {{start:number,end:number,chapters:Array<{key:string,title:string,page:string}>}|null}
  */
 function detectToc(lines, heads) {
   const limit = Math.min(lines.length, Math.max(200, Math.floor(lines.length * 0.6)));
   let first = -1;
+  // 锚点 A：Contents / Table of Contents 标题行（条目从其后续行开始）
   for (let i = 0; i < limit; i++) {
-    if (/\.{3,}\s*[ivxlcdm\d]+\s*$/i.test(lines[i].trim())) {
-      first = i;
-      break;
+    if (/^#{0,6}\s*(table of\s+)?contents\s*$/i.test(lines[i].trim())) {
+      let j = i + 1;
+      while (j < limit && !lines[j].trim()) j++;
+      if (j < limit && isTocLine(lines[j]) && lines[j].trim()) {
+        first = i;
+        break;
+      }
+    }
+  }
+  // 锚点 B：点线 + 页码行
+  if (first < 0) {
+    for (let i = 0; i < limit; i++) {
+      if (/\.{3,}\s*[ivxlcdm\d]+\s*$/i.test(lines[i].trim())) {
+        first = i;
+        break;
+      }
     }
   }
   if (first < 0) return null;
@@ -82,14 +100,25 @@ function detectToc(lines, heads) {
     while (j < limit && !lines[j].trim()) j++;
     return j < limit && isTocLine(lines[j]);
   };
+  // 短行容错：一行不满足目录特征、但下一非空行又满足时，视为被拆行的条目继续扩展
+  const shortGapIsToc = (i) => {
+    const t = lines[i].trim();
+    if (!t || t.length > 80) return false;
+    if (/^#{1,6}\s+/.test(t)) return false; // 标题行不用容错（避免吞掉正文标题）
+    return nextIsToc(i);
+  };
   let end = first;
+  let gap = 0; // 连续非目录行计数
   for (let i = first + 1; i < limit; i++) {
     const t = lines[i].trim();
     const headingWithoutPage = /^#{1,6}\s+/.test(t) && nextIsToc(i); // 如 "## Appendix B: …"（目录条目，无页码）
     if (isTocLine(lines[i]) || headingWithoutPage) {
       if (t) end = i;
+      gap = t ? 0 : gap;
+    } else if (gap === 0 && shortGapIsToc(i)) {
+      gap = 1; // 拆行/无页码条目的单行容错
     } else {
-      break; // 遇到正文行（长段落/表格/无页码且无目录后继）
+      break; // 长散文段（正文）或连续不符合目录特征：目录结束
     }
   }
   const chapters = [];
@@ -303,6 +332,67 @@ function analyzeDocument(text, { source = "" } = {}) {
       source: source || "document",
       reason: "trailing index/back-cover block",
     });
+  }
+
+  // 无标题前言/序言：正文区域内、第一个"第 1 章标记"之前的无标题正文（md-clean 常丢掉
+  // "## Preface" 标题行，只留下前言正文）。仅当目录明确列出 Foreword/Preface/Acknowledgments
+  // 等前置条目时才判定为前置资源——前言与"第 1 章无标题引言"仅凭排版无法区分，以目录为准；
+  // 目录没有前置条目时保持原样，绝不误切正文。区域内有任何标题时同样保守跳过。
+  {
+    const tocText = toc ? lines.slice(toc.start, toc.end + 1).join("\n") : "";
+    const hasFrontEntries = /(foreword|preface|acknowledge?ments?)/i.test(tocText);
+    if (hasFrontEntries) {
+      const removedSoFar = [];
+      if (title) removedSoFar.push([title.line, title.line]);
+      if (toc) {
+        removedSoFar.push([toc.start, toc.end]);
+        if (title && toc.start - 1 > title.line) removedSoFar.push([title.line + 1, toc.start - 1]);
+      }
+      for (const r of resources) if (!r.parent) removedSoFar.push([r.headLine, r.lineEnd]);
+      const isRemovedLine = (i) => removedSoFar.some(([a, b]) => i >= a && i <= b);
+      // 第一个"第 1 章"标记：编号 1 / 1.1 的标题，或与目录第 1 章同名的标题
+      const tocCh1 = (toc ? toc.chapters : []).find((c) => c.key === "1" && !c.appendix);
+      const norm = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+      let ch1Line = -1;
+      for (const h of heads) {
+        if (isRemovedLine(h.line)) continue;
+        if (/^1(?:\.\d+)*[.)]?\s+\S/.test(h.title.trim()) || (tocCh1 && norm(h.title) && norm(h.title) === norm(tocCh1.title))) {
+          ch1Line = h.line;
+          break;
+        }
+      }
+      if (ch1Line > 0) {
+        const headingInside = heads.some((h) => !isRemovedLine(h.line) && h.line < ch1Line);
+        let start = -1;
+        let end = -1;
+        for (let i = 0; i < ch1Line; i++) {
+          if (isRemovedLine(i) || !lines[i].trim()) continue;
+          if (start < 0) start = i;
+          end = i;
+        }
+        const frontText = start >= 0 ? lines.slice(start, end + 1).join("\n").trim() : "";
+        if (start >= 0 && !headingInside && frontText.length >= 200) {
+          // 不猜测具体是 Foreword 还是 Preface：正文里这段没有任何标题，目录又列出多个
+          // 前置条目，无法可靠对应——按通用"无标题前置内容"登记，原文完整保留。
+          resources.push({
+            id: makeId("preface", "front-matter", resources.length + 1),
+            kind: "preface",
+            kindLabel: "前言",
+            heading: "Unheaded front matter (before Chapter 1)",
+            level: 1,
+            headLine: start,
+            lineEnd: end,
+            lineRange: [start + 1, end + 1],
+            content: frontText,
+            parent: null,
+            status: "preserved",
+            confidence: 0.7,
+            source: source || "document",
+            reason: "unheaded front matter before chapter 1 (TOC lists front-matter entries)",
+          });
+        }
+      }
+    }
   }
 
   // 从正文移除：文档标题行 + 标题页/目录 + 最外层资源区间

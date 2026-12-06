@@ -57,6 +57,19 @@ const DEFAULT_SETTINGS = {
       maxCalls: 30,
       cache: true,
     },
+    // 可选科学知识提取（自 chunks-q-factual 迁移的 Stage 1；默认关闭，关闭时零模型调用）。
+    // 与切分设置完全隔离：启用与否不影响任何切分参数；模型连接复用 models[modelKey]。
+    knowledgeExtraction: {
+      enabled: false,
+      modelKey: "primary",
+      knowledgePointLength: 2000, // 每 N 字符提取约 1 个知识点（软引导配额，{{number}} 注入提示词）
+      timeoutMs: 600000, // 单次调用超时（大块知识提取较慢，沿用源项目 10 分钟）
+      retries: 1, // 配置级重试（阶段内另有固定 2 次尝试，与源项目 callStage 一致）
+      concurrency: 1, // 并发块数
+      cache: true, // 按 内容+提示词+模型+配额 缓存逐块结果（<stem>-knowledge/ 过程量目录）
+      jsonMode: false, // true = 请求端点启用 JSON 输出模式（response_format: json_object；大块格式崩坏时打开，端点需支持）
+      prompt: "", // 提示词覆盖；空 = 内置 KNOWLEDGE_ANALYSIS_PROMPT_EN（恢复默认即清空此项）
+    },
   },
   models: {
     primary: {

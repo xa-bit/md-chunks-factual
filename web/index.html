@@ -79,7 +79,7 @@
     <!-- 浏览分块 -->
     <section class="card">
       <h2>浏览（分块）</h2>
-      <p class="hint">查看指定 md 文献的文本块（角色 / 前提包 / 全文）；浏览的同时会在输出目录生成 <code>&lt;stem&gt;-chunks.md</code>（人读版）与 <code>&lt;stem&gt;-chunks.jsonl</code>（chunks-q 输入契约）。</p>
+      <p class="hint">查看指定 md 文献的文本块（角色 / 前提包 / 全文）；浏览 md 时会优先读取输出目录里已有的 <code>&lt;stem&gt;-chunks.jsonl</code>（没有才按当前设置即时重切，并在输出目录生成 <code>&lt;stem&gt;-chunks.md</code> 与 <code>&lt;stem&gt;-chunks.jsonl</code>）。也可以直接选 <code>&lt;stem&gt;-chunks.jsonl</code> 产物文件原样浏览（不重切、不写任何文件）。</p>
       <div class="settings-grid">
         <label class="field">
           <span>md 文件路径（可输入，也可点"选择文件"浏览）</span>
@@ -96,11 +96,13 @@
       <div class="download-bar">
         <button id="browse-btn" class="primary">浏览</button>
         <label class="checkbox-field"><input type="checkbox" id="browse-render-math" checked /> 渲染 LaTeX 公式</label>
+        <button id="browse-kn-btn" class="secondary hidden" type="button">生成知识清单（LLM）</button>
         <button id="browse-open-btn" class="secondary hidden">打开浏览文件所在目录</button>
         <span id="browse-summary" class="summary"></span>
       </div>
       <div id="logic-tree" class="logic-tree hidden"></div>
       <div id="browse-structure" class="logic-tree hidden"></div>
+      <div id="browse-knowledge" class="logic-tree hidden"></div>
       <div id="browse-layout" class="browse-layout hidden">
         <ul id="chunk-list" class="chunk-list"></ul>
         <div id="chunk-detail" class="chunk-detail"></div>
@@ -165,6 +167,23 @@
           <input type="text" id="set-enrich-max" style="width: 110px" />
         </label>
         <label class="field">
+          <span>知识提取配额（每 N 字符约 1 知识点，软引导）</span>
+          <input type="text" id="set-kn-kpl" style="width: 110px" />
+        </label>
+        <label class="field">
+          <span>知识提取并发（块数）</span>
+          <input type="text" id="set-kn-conc" style="width: 80px" />
+        </label>
+        <label class="field">
+          <span>知识提取重试（次/块）</span>
+          <input type="text" id="set-kn-retries" style="width: 80px" />
+        </label>
+        <label class="field">
+          <span>知识提取超时（ms/次调用）</span>
+          <input type="text" id="set-kn-timeout" style="width: 120px" />
+        </label>
+        <label class="checkbox-field" style="margin-top: 22px"><input type="checkbox" id="set-kn-cache" checked /> 知识缓存（内容/提示词/模型/配额不变时复用逐块提取结果，支持断点续跑）</label>
+        <label class="field">
           <span>仅切分前 N 块（0=全部）</span>
           <input type="text" id="set-chunklimit" style="width: 120px" />
         </label>
@@ -176,10 +195,19 @@
 
       <div class="download-bar">
         <button id="split-calc-btn" class="secondary">按上下文自动计算切分长度</button>
-        <span id="split-calc-out" class="summary">建议 max = min(输入约束, 输出约束)：输入 =（上下文 − 模板预留 − 输出预留）× 字符/token − 前提预留；输出 = 保证该块将生成的问题 JSON 能放进"预留输出 tokens"（每 N 字符 1 问 × ~140 tok/问）。min 保持小值（跨章合并门槛）；实际块大小仍由章节边界决定</span>
+        <span id="split-calc-out" class="summary">建议 max = min(输入约束, 输出约束)：输入 =（上下文 − 模板预留 − 输出预留）× 字符/token − 前提预留；输出 = 保证该块将生成的问题 JSON 能放进"预留输出 tokens"（每 N 字符 1 问 × ~140 tok/问）。min 保持小值（均衡下限与短块合并线）；块数按大章总长度规划（K = ceil(L/max)），实际块大小由大章边界决定</span>
       </div>
 
-      <h3 class="field-label">模型（全流程零 LLM（factual 切分纯本地规则），下方模型区仅为界面兼容，无需配置）</h3>
+      <h3 class="field-label">知识提取设置与提示词（生成入口：浏览区「生成知识清单（LLM）」按钮；自 chunks-q-factual 迁移的 Stage 1 模板）</h3>
+      <div class="download-bar">
+        <button id="kn-prompt-preview-btn" class="secondary" type="button">预览最终提示词（零 LLM）</button>
+        <button id="kn-prompt-restore-btn" class="secondary" type="button">恢复默认提示词</button>
+        <span id="kn-prompt-status" class="summary"></span>
+      </div>
+      <textarea id="set-kn-prompt" rows="6" style="width: 100%; font-family: monospace; font-size: 12px" placeholder="留空 = 使用内置默认模板（KNOWLEDGE_ANALYSIS_PROMPT_EN：{{number}} 注入知识点配额、{{text}} 注入块正文）。编辑后缓存自动失效并按新提示词重新提取。"></textarea>
+      <pre id="kn-prompt-preview" class="hidden" style="max-height: 320px; overflow: auto; background: #f6f8fa; padding: 10px; border-radius: 6px; font-size: 12px; white-space: pre-wrap; word-break: break-word"></pre>
+
+      <h3 class="field-label">模型（切分主体零 LLM；「知识提取」与「语义增强」开启时才需要配置下方模型区）</h3>
       <div id="models-box"></div>
 
       <div class="download-bar">

@@ -246,48 +246,80 @@ function processSections(sections, outline, minSplitLength, maxSplitLength, opti
  * 分割超长小节（simple 模式，easy-dataset 原方案）：段落 → 句子 → 定长硬切兜底。
  * 与科研流程的 splitLongSection（原子化装箱、超长公式/表格整块保留）不同：
  * factual 文档优先保证块长 ≤ max（超长无标点文本也会硬切）。
+ *
+ * minSplitLength > 0 时启用均衡装箱：若贪心装箱（按 max 填满）的末块 < min，
+ * 按 n = ceil(total/max) 估算块数、以 total/n 为目标长度重新装箱，避免
+ * "32000 + 1100" 这类短尾 Part（信息量不足，不利下游问题生成）。段间原始分隔
+ * 通过 glue 保留（句子级续段不插入空行）。
  * @param {Object} section - 段落对象
  * @param {number} maxSplitLength - 最大分割字数
+ * @param {number} [minSplitLength=0] - 最小分割字数（0 = 旧版纯贪心行为）
  * @returns {Array} - 分割后的段落数组
  */
-function splitLongSectionSimple(section, maxSplitLength) {
+function splitLongSectionSimple(section, maxSplitLength, minSplitLength = 0) {
   const paragraphs = String(section.content || '').split(/\n\n+/);
-  const result = [];
-  let currentChunk = '';
+  // 1) 展开为装箱单元：普通段落 glue='\n\n'；超长段落逐句子成单元（glue=''，
+  //    留待装箱阶段按 target 聚合——若先按 max 预装箱，均衡重装箱会失去粒度）。
+  //    超长句子仍定长硬切。
+  const pieces = [];
   for (const paragraph of paragraphs) {
     if (paragraph.length > maxSplitLength) {
-      if (currentChunk.length > 0) {
-        result.push(currentChunk);
-        currentChunk = '';
-      }
       // easy-dataset 原版的静默丢字缺陷：句切正则只匹配"以终止符结尾"的句子，
       // 最后一个终止符之后的未收尾尾段（如无句号的公式/表格/列表）会被整段丢弃。
       // 修复：把未匹配的尾段作为最后一个"句子"参与装箱（超长仍走定长硬切）。
       const terminated = paragraph.match(/[^.!?。！？]+[.!?。！？]+/g) || [];
       const matchedLen = terminated.join("").length;
       const sentenceSplit = paragraph.slice(0, matchedLen) === "" ? [paragraph] : (terminated.concat(paragraph.slice(matchedLen) ? [paragraph.slice(matchedLen)] : []));
-      let sentenceChunk = '';
+      let first = true;
       for (const sentence of sentenceSplit) {
-        if ((sentenceChunk + sentence).length <= maxSplitLength) {
-          sentenceChunk += sentence;
-        } else {
-          if (sentenceChunk.length > 0) result.push(sentenceChunk);
-          if (sentence.length > maxSplitLength) {
-            for (let i = 0; i < sentence.length; i += maxSplitLength) result.push(sentence.substr(i, maxSplitLength));
-          } else {
-            sentenceChunk = sentence;
+        if (sentence.length > maxSplitLength) {
+          for (let i = 0; i < sentence.length; i += maxSplitLength) {
+            pieces.push({ text: sentence.substr(i, maxSplitLength), glue: first ? '\n\n' : '' });
+            first = false;
           }
+        } else {
+          pieces.push({ text: sentence, glue: first ? '\n\n' : '' });
+          first = false;
         }
       }
-      if (sentenceChunk.length > 0) currentChunk = sentenceChunk;
-    } else if ((currentChunk + '\n\n' + paragraph).length <= maxSplitLength) {
-      currentChunk = currentChunk.length > 0 ? currentChunk + '\n\n' + paragraph : paragraph;
     } else {
-      result.push(currentChunk);
-      currentChunk = paragraph;
+      pieces.push({ text: paragraph, glue: '\n\n' });
     }
   }
-  if (currentChunk.length > 0) result.push(currentChunk);
+  // 2) 装箱：cur 达到 target 或再加会超 max 时封块；target=Infinity 即旧版纯贪心
+  const pack = (target) => {
+    const out = [];
+    let cur = '';
+    for (const piece of pieces) {
+      const sep = cur === '' ? '' : piece.glue;
+      const next = cur + sep + piece.text;
+      if (cur !== '' && (cur.length >= target || next.length > maxSplitLength)) {
+        out.push(cur);
+        cur = piece.text;
+      } else {
+        cur = next;
+      }
+    }
+    if (cur.length > 0) out.push(cur);
+    return out;
+  };
+  let result = pack(Infinity);
+  // 3) 均衡重装箱：贪心末块 < min 时，按理论最少块数 n=ceil(total/max) 均摊
+  //   （贪心可能因段落粒度多出碎块，n 不取 result.length；target 留 8% 余量防溢出 max）
+  if (minSplitLength > 0 && result.length >= 2 && result[result.length - 1].length < minSplitLength) {
+    const total = result.reduce((s, p) => s + p.length, 0);
+    const n = Math.max(2, Math.ceil(total / maxSplitLength));
+    const target = Math.min(Math.ceil(total / n), Math.floor(maxSplitLength * 0.92));
+    const repacked = pack(target);
+    const lastOf = (arr) => arr[arr.length - 1].length;
+    if (lastOf(repacked) >= minSplitLength || lastOf(repacked) > lastOf(result)) result = repacked;
+    // 仍短：并入前一块（≤ max 时）
+    if (result.length >= 2 && result[result.length - 1].length < minSplitLength) {
+      const prev = result[result.length - 2];
+      const last = result[result.length - 1];
+      if (prev.length + 2 + last.length <= maxSplitLength) result.splice(result.length - 2, 2, prev + '\n\n' + last);
+    }
+  }
   return result;
 }
 

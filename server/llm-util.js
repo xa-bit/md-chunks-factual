@@ -38,6 +38,59 @@ function tryJsonRepair(s) {
   }
 }
 
+/**
+ * 收集文本中所有顶层括号配对完整的 JSON 值区间（单趟字符串感知扫描）。
+ * 字符串内部的 {}/[] 不参与配对；散落/错配的闭括号视为结构断裂，重开扫描。
+ */
+function topLevelJsonSpans(s) {
+  const spans = [];
+  const stack = [];
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === "\\") esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') {
+      inStr = true;
+      continue;
+    }
+    if (c === "{" || c === "[") stack.push({ ch: c, start: i });
+    else if (c === "}" || c === "]") {
+      const top = stack.pop();
+      if (!top) continue; // 散落的闭括号：忽略
+      if ((c === "}" && top.ch !== "{") || (c === "]" && top.ch !== "[")) {
+        stack.length = 0; // 错配：结构已坏，其后内容重新开始
+        continue;
+      }
+      if (!stack.length) spans.push({ start: top.start, end: i });
+    }
+  }
+  return spans;
+}
+
+/**
+ * 从文本中提取最后一个括号配对完整的 JSON 值。
+ * 用途：推理型模型把思维链泄漏进 content 时，真正的 JSON 答案通常位于推理文本之后；
+ * 逐个取顶层完整值（从最后一个向前）尝试解析，比"首括号到尾括号截取"更能命中。
+ */
+function extractLastBalancedJson(text) {
+  const s = String(text ?? "");
+  const spans = topLevelJsonSpans(s);
+  for (let i = spans.length - 1; i >= 0; i--) {
+    try {
+      return JSON.parse(s.slice(spans[i].start, spans[i].end + 1));
+    } catch {
+      /* 该片段不合法，向前找更早的完整值 */
+    }
+  }
+  return undefined;
+}
+
 function extractJsonFromLLMOutput(output) {
   let text = String(output ?? "");
   if (text.trim().startsWith("<think")) {
@@ -71,9 +124,13 @@ function extractJsonFromLLMOutput(output) {
     try {
       return JSON.parse(slice);
     } catch {
-      return tryJsonRepair(slice);
+      const repaired = tryJsonRepair(slice);
+      if (repaired !== undefined) return repaired;
     }
   }
+  // 思维链泄漏兜底：取最后一个括号配对完整的 JSON 值（真正的答案通常在推理文本之后）
+  const lastBalanced = extractLastBalancedJson(text);
+  if (lastBalanced !== undefined) return lastBalanced;
   return tryJsonRepair(text);
 }
 
@@ -123,4 +180,4 @@ function unwrap(json) {
   return json;
 }
 
-module.exports = { extractJsonFromLLMOutput, safeParseJSON, extractThinkChain, extractAnswer, unwrap };
+module.exports = { extractJsonFromLLMOutput, safeParseJSON, extractThinkChain, extractAnswer, unwrap, topLevelJsonSpans, extractLastBalancedJson };

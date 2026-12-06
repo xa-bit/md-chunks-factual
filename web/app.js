@@ -78,7 +78,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // ---------------------------------------------------------------------------
 
 const MODEL_KEYS = ["primary"];
-const MODEL_LABELS = { primary: "章节分类兜底（primary；切分零 LLM，仅此项可选调用）" };
+const MODEL_LABELS = { primary: "primary（「知识提取」与「语义增强」开启时调用；切分本身零 LLM）" };
 let providers = [];
 let modelSources = []; // 同目录下其他项目可导入的模型配置（/api/model-sources）
 
@@ -383,6 +383,15 @@ function currentSettings() {
         maxCalls: Number($("set-enrich-max").value) || 30,
         cache: true,
       },
+      knowledgeExtraction: {
+        modelKey: "primary",
+        knowledgePointLength: Number($("set-kn-kpl").value) || 2000,
+        timeoutMs: Number($("set-kn-timeout").value) || 600000,
+        retries: Number($("set-kn-retries").value) || 0,
+        concurrency: Math.max(1, Number($("set-kn-conc").value) || 1),
+        cache: $("set-kn-cache").checked,
+        prompt: $("set-kn-prompt").value,
+      },
     },
     models: collectModels(),
     pipeline: {
@@ -408,6 +417,12 @@ function applySettings(s) {
   $("set-deriv-max").value = s.taskConfig?.derivationContext?.maxPremiseChars ?? 2000;
   $("set-enrich").checked = !!s.taskConfig?.semanticEnrichment?.enabled;
   $("set-enrich-max").value = s.taskConfig?.semanticEnrichment?.maxCalls ?? 30;
+  $("set-kn-kpl").value = s.taskConfig?.knowledgeExtraction?.knowledgePointLength ?? 2000;
+  $("set-kn-conc").value = s.taskConfig?.knowledgeExtraction?.concurrency ?? 1;
+  $("set-kn-retries").value = s.taskConfig?.knowledgeExtraction?.retries ?? 1;
+  $("set-kn-timeout").value = s.taskConfig?.knowledgeExtraction?.timeoutMs ?? 600000;
+  $("set-kn-cache").checked = s.taskConfig?.knowledgeExtraction?.cache !== false;
+  $("set-kn-prompt").value = s.taskConfig?.knowledgeExtraction?.prompt || "";
   renderModels(s.models || {});
 }
 
@@ -747,6 +762,15 @@ function mathPre(className, text) {
 }
 
 let browseData = null;
+let knowledgeRows = []; // 最终知识清单（<stem>-knowledge.jsonl），按 chunkIndex 对齐浏览区展示
+
+/** 知识点徽章中文标签（简洁短词） */
+const KN_LABELS = {
+  type: { fact: "事实", definition: "定义", mechanism: "机制", relationship: "关系", quantitative_relationship: "定量关系", empirical_finding: "实证发现", model: "模型", principle: "原理", limitation: "局限", application: "应用" },
+  sig: { high: "核心", medium: "支撑", low: "次要" },
+  gen: { general: "普适", typical_empirical: "典型实证", study_specific: "个例", incidental: "边角" },
+  quan: { qualitative: "定性", quantitative: "定量", formula_based: "公式", parameter_specific: "拟合参数" },
+};
 
 async function openBrowse({ inputPath, outDir }) {
   if (!inputPath) throw new Error("缺少 md 路径");
@@ -765,6 +789,68 @@ async function openBrowse({ inputPath, outDir }) {
   renderLogicTree(data.logicTree, data.chunks);
   renderStructure(data);
   renderChunkList();
+  $("browse-kn-btn").classList.remove("hidden");
+  await loadKnowledgePanel();
+}
+
+// ---------------------------------------------------------------------------
+// 知识清单（浏览区）：读取 <stem>-knowledge.jsonl → 文档级摘要 + 逐块知识点展示
+// ---------------------------------------------------------------------------
+
+/** 最终知识清单的保存目录与路径（与后端 resolveKnowledgeSaveDir 同规则：-chunks 目录 → 其所在目录） */
+function knowledgeRequest() {
+  if (!browseData) return null;
+  return { stem: browseData.stem, outDir: browseData.outDir };
+}
+
+async function loadKnowledgePanel() {
+  const box = $("browse-knowledge");
+  const req = knowledgeRequest();
+  if (!req) return;
+  try {
+    const r = await api("/api/knowledge-load", req);
+    knowledgeRows = r.rows || [];
+  } catch {
+    knowledgeRows = [];
+  }
+  renderKnowledgeSummary(box);
+  if (currentChunkIdx !== null) showChunk(currentChunkIdx);
+  // 若该文献的知识提取任务正在后台运行：恢复进度显示与轮询（页面刷新/重进不丢状态）
+  try {
+    const st = await api("/api/status");
+    const k = st.knowledge || {};
+    if (k.running && k.stem === (browseData && browseData.stem)) {
+      $("browse-kn-btn").disabled = true;
+      $("browse-summary").textContent = `知识提取中… ${k.done ?? 0}/${k.total ?? "?"} 块完成（可「停止」中断；已完成的块有缓存）`;
+      pollKnowledgeJob();
+    }
+  } catch {
+    /* 状态查询失败不影响浏览 */
+  }
+}
+
+function renderKnowledgeSummary(box) {
+  box.innerHTML = "";
+  if (!knowledgeRows.length) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+  const ok = knowledgeRows.filter((r) => r.extractionStatus === "success");
+  const points = ok.reduce((n, r) => n + (r.knowledge || []).length, 0);
+  const rels = ok.reduce((n, r) => n + (r.relations || []).length, 0);
+  const failed = knowledgeRows.length - ok.length;
+  const title = document.createElement("h4");
+  title.className = "ga-stats-title";
+  title.textContent = "科学知识清单（可选 LLM 知识提取产物；最终文件 <stem>-knowledge.jsonl，过程量在 <stem>-knowledge/）";
+  const p = document.createElement("p");
+  p.className = "hint";
+  p.textContent =
+    `教材：${knowledgeRows[0].textbook || knowledgeRows[0].documentId} · 已提取 ${ok.length}/${knowledgeRows.length} 块` +
+    ` · 知识点 ${points} · 显式关系 ${rels}` +
+    (failed ? ` · 失败 ${failed} 块（重跑自动重试失败块）` : "");
+  box.appendChild(title);
+  box.appendChild(p);
 }
 
 /** 文档结构面板：标题 / 文档级资源 / 符号注册表 / 章节 / 语义增强日志 */
@@ -993,6 +1079,92 @@ function showChunk(index) {
     detail.appendChild(det);
   }
 
+  // 科学知识清单（可选 LLM 提取产物）：检测到已生成 <stem>-knowledge.jsonl 时同步显示。
+  // 简洁样式：默认折叠；知识点 = 命题 + 徽章行 + 证据引用；关系 = 单行摘要。
+  const krow = knowledgeRows.find((r) => r.chunkIndex === index);
+  if (krow) {
+    const pts = krow.knowledge || [];
+    const rels = krow.relations || [];
+    const ov = krow.chunkOverview || {};
+    const stale = typeof c.charLen === "number" && typeof krow.charLen === "number" && c.charLen !== krow.charLen;
+    const det = document.createElement("details");
+    det.className = "kn-box";
+    det.open = krow.extractionStatus !== "success";
+    const sum = document.createElement("summary");
+    if (krow.extractionStatus === "success") {
+      sum.textContent = `✦ 科学知识清单 · ${pts.length} 知识点${rels.length ? ` · ${rels.length} 关系` : ""}${krow.cached ? " · 缓存" : ""}${stale ? " · 旧版结果（分块已更新）" : ""}`;
+    } else if (krow.extractionStatus === "failed") {
+      sum.textContent = "✦ 知识提取失败（重跑自动重试该块）";
+    } else {
+      sum.textContent = "✦ 本块未提取（空块或跳过）";
+    }
+    det.appendChild(sum);
+    if (krow.extractionStatus === "failed") {
+      const err = document.createElement("p");
+      err.className = "kn-overview";
+      err.textContent = krow.extractionError || "未知错误";
+      det.appendChild(err);
+    } else if (krow.extractionStatus === "success") {
+      if (ov.mainPurpose) {
+        const ovP = document.createElement("p");
+        ovP.className = "kn-overview";
+        ovP.textContent = `概览：${ov.mainPurpose}${ov.scope ? `（${ov.scope}）` : ""}`;
+        det.appendChild(ovP);
+      }
+      if (pts.length) {
+        const ol = document.createElement("ol");
+        ol.className = "kn-list";
+        for (const k of pts) {
+          const li = document.createElement("li");
+          const prop = document.createElement("div");
+          prop.className = "kn-prop";
+          prop.textContent = k.proposition;
+          li.appendChild(prop);
+          const badges = document.createElement("div");
+          badges.className = "kn-badges";
+          const chip = (text, hl) => {
+            const b = document.createElement("span");
+            b.className = "kn-badge" + (hl ? " hl" : "");
+            b.textContent = text;
+            return b;
+          };
+          badges.appendChild(chip(KN_LABELS.type[k.knowledgeType] || k.knowledgeType));
+          badges.appendChild(chip(KN_LABELS.sig[k.scientificSignificance] || k.scientificSignificance, k.scientificSignificance === "high"));
+          badges.appendChild(chip(KN_LABELS.gen[k.generalizability] || k.generalizability));
+          if (k.quantitativeStatus && k.quantitativeStatus !== "not_applicable") badges.appendChild(chip(KN_LABELS.quan[k.quantitativeStatus] || k.quantitativeStatus));
+          if (k.independentValue) badges.appendChild(chip("独立价值"));
+          const anchors = [...(k.keyEntities || []), ...(k.keyVariables || []), ...(k.keyProcesses || [])].filter(Boolean).slice(0, 8);
+          if (anchors.length) {
+            const anchorText = anchors.join(" ");
+            badges.appendChild(chip("锚点 " + (anchorText.length > 48 ? anchorText.slice(0, 48) + "…" : anchorText)));
+          }
+          li.appendChild(badges);
+          if ((k.sourceEvidence || []).length) {
+            const ev = document.createElement("div");
+            ev.className = "kn-evidence";
+            const quote = k.sourceEvidence[0].length > 150 ? k.sourceEvidence[0].slice(0, 150) + "…" : k.sourceEvidence[0];
+            ev.textContent = `❝ ${quote}${k.sourceEvidence.length > 1 ? `（等 ${k.sourceEvidence.length} 处）` : ""}❞`;
+            li.appendChild(ev);
+          }
+          ol.appendChild(li);
+        }
+        det.appendChild(ol);
+      }
+      if (rels.length) {
+        const ul = document.createElement("ul");
+        ul.className = "kn-rels";
+        for (const r of rels) {
+          const li = document.createElement("li");
+          const text = r.relationship && r.relationship.length > 90 ? r.relationship.slice(0, 90) + "…" : r.relationship;
+          li.textContent = `${r.source} → ${r.target}${r.relationType ? ` · ${r.relationType}` : ""}：${text}`;
+          ul.appendChild(li);
+        }
+        det.appendChild(ul);
+      }
+    }
+    detail.appendChild(det);
+  }
+
   detail.appendChild(mathPre("chunk-content", c.content));
 }
 
@@ -1008,6 +1180,92 @@ $("browse-render-math").addEventListener("change", () => {
 
 $("browse-open-btn").addEventListener("click", () => {
   if (browseData) api("/api/open-dir", { dir: browseData.outDir }).catch(() => {});
+});
+
+// 浏览区「生成知识清单（LLM）」：唯一的知识提取入口——对当前浏览文献的已有分块独立执行
+//（不重切分）。异步任务：立即启动、前端轮询 /api/status 进度；已完成的块走缓存，0 次重复调用。
+let knPollTimer = null;
+function pollKnowledgeJob() {
+  if (knPollTimer) clearInterval(knPollTimer);
+  knPollTimer = setInterval(async () => {
+    let k = null;
+    try {
+      k = (await api("/api/status")).knowledge || { running: false };
+    } catch {
+      return; // 网络抖动：下一轮重试
+    }
+    if (k.running) {
+      if (browseData && k.stem === browseData.stem) {
+        $("browse-summary").textContent = `知识提取中… ${k.done ?? 0}/${k.total ?? "?"} 块完成（可「停止」中断；已完成的块有缓存）`;
+      }
+      return;
+    }
+    clearInterval(knPollTimer);
+    knPollTimer = null;
+    $("browse-kn-btn").disabled = false;
+    if (k.error) {
+      $("browse-summary").textContent = "✗ 知识提取失败：" + k.error;
+      addLog("fail", "知识提取失败", k.error);
+      return;
+    }
+    if (k.stats) {
+      const s = k.stats;
+      $("browse-summary").textContent = `知识提取完成：成功 ${s.success}/${s.totalChunks}，知识点 ${s.knowledgePoints}，关系 ${s.relations}（缓存命中 ${s.cacheHits}）`;
+      addLog("ok", "知识提取完成", `成功 ${s.success}/${s.totalChunks} · 知识点 ${s.knowledgePoints} · 关系 ${s.relations} · 缓存命中 ${s.cacheHits}`);
+    } else {
+      $("browse-summary").textContent = "知识提取任务已结束（服务可能重启过），清单已刷新";
+    }
+    if (browseData) await loadKnowledgePanel();
+  }, 4000);
+}
+
+$("browse-kn-btn").addEventListener("click", async () => {
+  if (!browseData) return;
+  const chunksPath = browseData.outDir ? `${browseData.outDir.replace(/\/+$/, "")}/${browseData.stem}-chunks.jsonl` : "";
+  if (!chunksPath) return alert("缺少输出目录，无法定位 -chunks.jsonl");
+  $("browse-kn-btn").disabled = true;
+  $("browse-summary").textContent = "启动知识提取…";
+  try {
+    const r = await api("/api/knowledge-extract", { chunksPath, force: false });
+    addLog("", `${r.stem}（知识提取已启动）`, `共 ${r.total} 块；已完成的块自动跳过（0 次重复调用）`);
+    $("browse-summary").textContent = `知识提取已启动：共 ${r.total} 块（已缓存的块自动跳过）`;
+    pollKnowledgeJob();
+  } catch (e) {
+    $("browse-kn-btn").disabled = false;
+    addLog("fail", `${browseData.stem}（知识提取启动失败）`, e.message);
+    $("browse-summary").textContent = "✗ 知识提取启动失败：" + e.message;
+  }
+});
+
+// 提示词预览（零 LLM）：与执行共用同一 buildKnowledgePrompt / effectiveKnowledgePrompt。
+// 已浏览文献时按该文档前 3 块构造精确提示词；否则用内置示例块展示当前设置效果。
+$("kn-prompt-preview-btn").addEventListener("click", async () => {
+  const out = $("kn-prompt-preview");
+  const status = $("kn-prompt-status");
+  try {
+    scheduleSave();
+    const payload = { mode: "sample" };
+    if (browseData && browseData.outDir) {
+      payload.mode = "document";
+      payload.chunksPath = `${browseData.outDir.replace(/\/+$/, "")}/${browseData.stem}-chunks.jsonl`;
+      payload.limit = 3;
+    }
+    const r = await api("/api/knowledge-preview", payload);
+    out.classList.remove("hidden");
+    out.textContent = r.prompts.map((p) => `─── 块 ${p.chunkIndex}（${p.charLen} 字符 → 配额约 ${p.quota} 个知识点）───\n\n${p.prompt}`).join("\n\n\n");
+    status.textContent = `✔ 提示词版本 ${r.promptVersion} #${r.promptHash}${r.overridden ? "（使用编辑版）" : "（内置默认）"} · 模型 ${r.model.modelId || "未配置"} · 每 ${r.knowledgePointLength} 字符约 1 知识点`;
+  } catch (e) {
+    out.classList.remove("hidden");
+    out.textContent = "✗ 预览失败：" + e.message;
+    status.textContent = "";
+  }
+});
+
+// 恢复默认提示词：清空覆盖（内置模板即默认），保存设置后刷新预览状态
+$("kn-prompt-restore-btn").addEventListener("click", () => {
+  $("set-kn-prompt").value = "";
+  scheduleSave();
+  $("kn-prompt-status").textContent = "已恢复内置默认提示词（覆盖已清空；缓存将按新提示词哈希失效）";
 });
 
 // ---------------------------------------------------------------------------

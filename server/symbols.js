@@ -155,18 +155,47 @@ function parseSymbolTables(resources) {
         addSymbol(symCell, defCell, meta);
       }
     }
-    // HTML 表格（部分 md-clean 版本把符号表输出成 <table><tr><td>符号</td><td>定义</td>）
+    // HTML 表格（部分 md-clean 版本把符号表输出成 <table><tr><td>符号</td><td>定义</td>，
+    // 且整表可能挤在同一行）：逐 <tr> 解析；rowspan 续行（整行只有一个定义单元格）
+    // 并入上一个符号的定义列表，不臆造新符号。
+    let lastHtmlSymbol = null;
     lines.forEach((line, idx) => {
       if (!/<t[dh][^>]*>/i.test(line)) return;
-      const cells = [...line.matchAll(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi)].map((m) => m[1].replace(/<[^>]+>/g, "").trim());
-      if (cells.length < 2) return;
-      const meta = { resourceId: res.id, heading: res.heading, lineRange: res.lineRange, tableRow: res.lineRange[0] + idx, rawRow: line.trim() };
-      if (!cells[0]) return;
-      if (!isSymbolLike(cells[0])) {
-        unresolved.push({ ...meta, kind: "definition-in-symbol-cell", status: "incomplete", candidateDefinition: cells.filter(Boolean).join(" | "), reason: "HTML table first cell looks like a definition" });
-        return;
+      const rowHtml = [];
+      const rowRe = /<tr[^>]*>([\s\S]*?)<\/tr>/gi;
+      let rm;
+      while ((rm = rowRe.exec(line))) rowHtml.push(rm[1]);
+      if (!rowHtml.length) rowHtml.push(line); // 没有 <tr> 包裹的散单元格
+      for (const html of rowHtml) {
+        const cells = [...html.matchAll(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/gi)].map((m) =>
+          m[1].replace(/<[^>]+>/g, " ").replace(/&nbsp;/gi, " ").replace(/\s+/g, " ").trim()
+        );
+        if (!cells.length || cells.every((c) => !c)) continue;
+        const meta = { resourceId: res.id, heading: res.heading, lineRange: res.lineRange, tableRow: res.lineRange[0] + idx, rawRow: html.replace(/\s+/g, " ").trim().slice(0, 200) };
+        if (cells.length === 1 || !cells.slice(1).some(Boolean)) {
+          // rowspan 续行 / 只有定义的行：并入上一个符号；没有可依附符号时记 unresolved
+          const def = cells.filter(Boolean).join(" | ");
+          if (lastHtmlSymbol && def) {
+            if (!lastHtmlSymbol.definitions.some((d) => d.meaning === def)) {
+              lastHtmlSymbol.definitions.push({ meaning: def, source: res.heading, status: "parsed" });
+            }
+          } else if (def) {
+            unresolved.push({ ...meta, kind: "missing-symbol", status: "incomplete", candidateDefinition: def, reason: "HTML table row without a symbol cell" });
+          }
+          continue;
+        }
+        if (!cells[0]) {
+          unresolved.push({ ...meta, kind: "missing-symbol", status: "incomplete", candidateDefinition: cells.filter(Boolean).join(" | "), reason: "HTML table row with empty symbol cell" });
+          continue;
+        }
+        if (!isSymbolLike(cells[0])) {
+          unresolved.push({ ...meta, kind: "definition-in-symbol-cell", status: "incomplete", candidateDefinition: cells.filter(Boolean).join(" | "), reason: "HTML table first cell looks like a definition" });
+          continue;
+        }
+        const before = symbols.length;
+        addSymbol(cells[0], cells.slice(1).filter(Boolean).join(" | "), meta);
+        if (symbols.length > before) lastHtmlSymbol = symbols[symbols.length - 1];
       }
-      addSymbol(cells[0], cells.slice(1).filter(Boolean).join(" | "), meta);
     });
 
     // 纯文本定义行（部分版本无表格：`F (1) frictional force…` / `$D_{\mathrm{A}}$ dissipation rate…`）

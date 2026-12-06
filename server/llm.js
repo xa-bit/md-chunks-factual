@@ -54,6 +54,7 @@ async function chatCompletion(cfg, prompt, { timeoutMs = 600000, retries = 1, sy
         };
         const reasoning = reasoningBodyFor(cfg.reasoningId);
         if (reasoning) Object.assign(body, reasoning); // 思考等级参数（设置页扫描后选择）
+        if (cfg.jsonMode) body.response_format = { type: "json_object" }; // JSON 输出模式（端点需支持；OpenAI 兼容网关普遍支持）
         const res = await requestJson(url, {
           method: "POST",
           headers,
@@ -86,6 +87,42 @@ async function testModel(cfg) {
     return { ok: /ok/i.test(out) || out.length > 0, detail: clip(out, 80) };
   } catch (e) {
     return { ok: false, detail: e.message };
+  }
+}
+
+/** 健康检查 URL（llama-server 在根路径提供 /health；/v1 结尾的 endpoint 不重复补 /v1） */
+function healthUrls(endpoint) {
+  const base = normalizeEndpoint(endpoint).replace(/\/+$/, "");
+  const urls = [`${base}/health`];
+  if (!/\/v\d+$/.test(base)) urls.push(`${base}/v1/health`);
+  return urls;
+}
+
+/**
+ * 模型服务预检（自 chunks-q-factual 迁移）：先探 llama-server 的 /health（不消耗推理），
+ * 非 llama 实现或无 /health 时降级为一次极小补全（max_tokens 128）。返回 {ok, detail}，不抛错。
+ * 用途：跑知识提取前确认服务就绪——服务僵死/不可达时以明确报错拦住，而不是让正式请求逐块失败。
+ */
+async function preflightModel(cfg, { timeoutMs = 30000, signal } = {}) {
+  if (!cfg || !cfg.endpoint) return { ok: false, detail: "模型未配置接口地址 (endpoint)" };
+  const headers = {};
+  if (cfg.apiKey) headers.authorization = `Bearer ${cfg.apiKey}`;
+  let healthErr = null;
+  for (const url of healthUrls(cfg.endpoint)) {
+    try {
+      const res = await requestJson(url, { method: "GET", headers, timeoutMs: Math.min(10000, timeoutMs), signal });
+      if (res.ok && res.json && res.json.status === "ok") return { ok: true, detail: "health ok" };
+      if (res.status === 503) return { ok: false, detail: "模型仍在加载（/health 返回 503），稍后重试" };
+      /* 404/405：该实现无此路径，试下一形态后降级小补全 */
+    } catch (e) {
+      healthErr = e;
+    }
+  }
+  try {
+    const out = await chatCompletion({ ...cfg, maxTokens: 128 }, "Reply with exactly: OK", { timeoutMs, retries: 0, signal });
+    return { ok: /ok/i.test(out) || out.length > 0, detail: `probe ok: ${clip(out, 40)}` };
+  } catch (e) {
+    return { ok: false, detail: `${e.message}${healthErr ? `（/health: ${healthErr.message}）` : ""}` };
   }
 }
 
@@ -293,4 +330,6 @@ module.exports = {
   REASONING_PROBES,
   reasoningBodyFor,
   scanReasoningLevels,
+  healthUrls,
+  preflightModel,
 };

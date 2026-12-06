@@ -24,6 +24,13 @@ const { computeChunks } = require("./chunker");
 const { loadChunksFile } = require("./review");
 const { loadState, saveState, MODEL_PROVIDERS, recommendedSplitLengths } = require("./state");
 const { testModel, listModels, scanReasoningLevels } = require("./llm");
+const {
+  runKnowledgeForDocument,
+  resolveKnowledgeSaveDir,
+  knowledgePaths,
+  loadKnowledgeFile,
+} = require("./knowledge-pipeline");
+const { knowledgeQuotaFor, buildKnowledgePrompt, effectiveKnowledgePrompt, promptHash, KNOWLEDGE_PROMPT_VERSION } = require("./knowledge");
 
 const PORT = Number(process.env.PORT) || 3219;
 const ROOT = path.resolve(__dirname, "..");
@@ -32,6 +39,7 @@ const WEB_DIR = path.join(ROOT, "web");
 let state = loadState();
 let current = null; // 当前处理任务 {stopped}
 let busy = false;
+let knowledgeJob = null; // 知识提取后台任务 {running, stem, saveDir, total, done, startedAt, error}
 
 // ---------------------------------------------------------------------------
 // 小工具
@@ -67,6 +75,18 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
+/** 任务日志器：每条带本地时间戳（处理 / 知识提取任务共用） */
+function newTaskLogger() {
+  const logs = [];
+  const stamp = () => new Date().toTimeString().slice(0, 8);
+  const log = (line) => {
+    const text = `[${stamp()}] ${line}`;
+    logs.push(text.slice(0, 560));
+    console.log("  [md-chunks-factual] " + text);
+  };
+  return { logs, log };
+}
+
 const MIME = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -90,7 +110,12 @@ function serveStatic(req, res, pathname) {
       res.writeHead(404);
       return res.end("Not Found");
     }
-    res.writeHead(200, { "Content-Type": MIME[path.extname(file)] || "application/octet-stream" });
+    // html/js/css 不缓存（前端改动即时生效）；字体等静态资源允许缓存
+    const code = /\.(html|js|css)$/i.test(file);
+    res.writeHead(200, {
+      "Content-Type": MIME[path.extname(file)] || "application/octet-stream",
+      "Cache-Control": code ? "no-cache" : "public, max-age=86400",
+    });
     res.end(content);
   });
 }
@@ -139,11 +164,12 @@ function flowDescription(settings) {
     `① 输入：教材/陈述性文献 md，或既有 <stem>-chunks.jsonl（成对 -chunks.md + -chunks.jsonl 的重划分）`,
     `② 剥离 References → 快照 -refs.json（分块与后续问题生成都不见文献表）`,
     `③ 结构识别：文档标题 → 元数据；符号表/术语表/前言等文档级资源单独抽出入 -resources.json（不参与正文切分）`,
-    `④ 切分：章优先（chapter-complete-first, section-complete-second；章边界硬隔离、节整体保留、超长节内部再切 Part i/N；min ${t.textSplitMinLength} / max ${t.textSplitMaxLength}；确定性、零 LLM）`,
+    `④ 切分：大章硬边界 + 章内规划式划分（chapter-complete-first, plan-then-split；块绝不跨大章；章内 K = ceil(L/max) 均衡归组、允许跨节、小节原子；超长节均衡再切 Part i/N；min ${t.textSplitMinLength} / max ${t.textSplitMaxLength}；确定性、零 LLM）`,
     `⑤ 引用与符号：类型化索引回溯 Eq/Sec/Fig/Table/Appendix（${d.enabled !== false ? "开" : "关"}，上限 ${d.maxPremiseChars ?? 2000} 字符/块，找不到对象记 unresolved）；逐块匹配符号定义（symbolRefs）`,
     `⑥ 可选语义增强：${t.semanticEnrichment && t.semanticEnrichment.enabled ? "开（仅多义符号消歧，带缓存/上限/失败回退）" : "关（零模型调用）"}`,
-    `⑦ 产物：-chunks.jsonl（chunks-q 输入契约，含 role/skipGen/premise + 章节/符号/未解析元数据） / -chunks.md / -resources.json / -refs.json / -chunks-meta.json`,
-    `⑧ 下游：chunks-q（端口 3217）读 -chunks.jsonl，按角色+数学触发分配 GA 后逐块生成问题 → q-a 生成答案`,
+    `⑦ 知识提取（独立入口，自 chunks-q-factual 迁移）：浏览区「生成知识清单（LLM）」按钮或 CLI 对已有 chunk 逐块提取（每 ${t.knowledgeExtraction?.knowledgePointLength || 2000} 字符约 1 个知识点；保存目录根写 <stem>-knowledge.jsonl，过程量落 <stem>-knowledge/；清单已最新时跳过，0 次模型调用）；处理流程本身零模型调用`,
+    `⑧ 产物：-chunks.jsonl（chunks-q 输入契约，含 role/skipGen/premise + 章节/符号/未解析元数据） / -chunks.md / -resources.json / -refs.json / -chunks-meta.json（知识提取开启时另写 <stem>-knowledge.jsonl）`,
+    `⑨ 下游：chunks-q（端口 3218）读 -chunks.jsonl 生成问题；或知识清单下游任务读 <stem>-knowledge.jsonl`,
   ];
 }
 
@@ -251,14 +277,9 @@ async function handleApi(req, res, pathname, body) {
     }
     busy = true;
     current = { stopped: false, abort: new AbortController() };
-    const logs = [];
-    const stamp = () => new Date().toTimeString().slice(0, 8);
-    const log = (line) => {
-      const text = `[${stamp()}] ${line}`; // 每条进度日志带本地时间，便于判断任务在排队还是已完成
-      logs.push(text.slice(0, 560));
-      console.log("  [md-chunks-factual] " + text);
-    };
+    const { logs, log } = newTaskLogger();
     try {
+      // 切分流程本身零 LLM；知识提取是独立入口（浏览区「生成知识清单」/ CLI），不在处理流程内自动执行
       const result = await processDocument({
         inputPath,
         outDir: effOut,
@@ -304,7 +325,14 @@ async function handleApi(req, res, pathname, body) {
   }
 
   if (pathname === "/api/status") {
-    return sendJson(res, 200, { ok: true, busy, hasStop: !!current });
+    return sendJson(res, 200, {
+      ok: true,
+      busy,
+      hasStop: !!current,
+      knowledge: knowledgeJob
+        ? { running: !!knowledgeJob.running, stem: knowledgeJob.stem, done: knowledgeJob.done, total: knowledgeJob.total, error: knowledgeJob.error, startedAt: knowledgeJob.startedAt, stats: knowledgeJob.stats || null }
+        : { running: false },
+    });
   }
 
   if (pathname === "/api/test-model") {
@@ -466,6 +494,57 @@ async function handleApi(req, res, pathname, body) {
     const inputPath = String(body.inputPath || "").trim();
     if (!inputPath) return sendJson(res, 400, { error: "缺少 inputPath" });
     if (isChunksMd(inputPath)) return sendJson(res, 400, { error: "输入是分块产物（*-chunks.md），请浏览文献原始 md" });
+    // 产品 jsonl 直接作为浏览输入：原样读取展示（绝不把 jsonl 文本当 Markdown 重切）
+    if (isChunksJsonl(inputPath)) {
+      const rows = loadChunksFile(inputPath);
+      if (!rows || !rows.length) return sendJson(res, 400, { error: `无法读取分块文件：${inputPath}` });
+      const stem = chunksStem(inputPath);
+      const outDir = path.dirname(inputPath);
+      let profile = { docType: "factual", docLabel: "", source: "product jsonl" };
+      let meta = null;
+      try {
+        meta = JSON.parse(fs.readFileSync(inputPath.replace(/-chunks\.jsonl$/i, "-chunks-meta.json"), "utf8"));
+        profile = meta.docProfile || profile;
+      } catch {
+        /* 无 meta */
+      }
+      const { buildLogicTree } = require("./structure");
+      const logicTree = buildLogicTree({ profile, chunkRows: rows });
+      return sendJson(res, 200, {
+        ok: true,
+        stem,
+        outDir,
+        chunksFrom: "file",
+        profile,
+        logicTree,
+        documentTitle: rows[0]?.documentTitle || (meta && meta.documentTitle) || "",
+        resources: (meta && meta.resources && meta.resources.items) || [],
+        registrySummary: (meta && meta.resources && meta.resources.symbols) || null,
+        chapters: (meta && meta.structure && meta.structure.chapters) || [],
+        enrichment: (meta && meta.enrichment) || null,
+        chunksMdPath: inputPath.replace(/-chunks\.jsonl$/i, "-chunks.md"),
+        totalChunks: rows.length,
+        chunks: rows.map((c) => ({
+          index: c.index,
+          summary: c.summary || "",
+          charLen: c.charLen ?? String(c.content || "").length,
+          content: String(c.content || ""),
+          role: c.role || "other",
+          skipGen: !!c.skipGen,
+          premise: c.premise || null,
+          premiseRefs: c.premiseRefs || [],
+          documentTitle: c.documentTitle || "",
+          chapterPath: c.chapterPath || [],
+          sectionPath: c.sectionPath || [],
+          headings: c.headings || [],
+          symbolRefs: c.symbolRefs || [],
+          symbolRefsTruncated: c.symbolRefsTruncated || 0,
+          unresolvedRefs: c.unresolvedRefs || [],
+          sourceRange: c.sourceRange || null,
+          part: c.part || null,
+        })),
+      });
+    }
     let outDir = String(body.outDir || "").trim();
     const inputStem = path.basename(inputPath).replace(/\.md$/i, "");
     // 输出目录约定与任务/扫盘一致：给定的是"输出根目录"时写 <outDir>/<stem>-chunks/；
@@ -553,6 +632,126 @@ async function handleApi(req, res, pathname, body) {
         sourceRange: c.sourceRange || null,
       })),
     });
+  }
+
+  // 知识提取（异步任务）：对已有 <stem>-chunks.jsonl 逐块提取科学知识清单（不重跑切分）。
+  // 立即返回 {started:true}，前端经 /api/status 轮询进度——长任务不再挂住 HTTP 连接
+  //（此前同步等待整场提取，任何网络抖动都会让界面误报 "Failed to fetch"，而任务实际仍在跑）。
+  // 保存目录：显式 outDir 优先；否则按约定（<stem>-chunks/ 所在目录或 jsonl 所在目录）。
+  if (pathname === "/api/knowledge-extract") {
+    if (busy || current || (knowledgeJob && knowledgeJob.running)) return sendJson(res, 409, { error: "已有处理任务在执行中" });
+    const chunksPath = String(body.chunksPath || "").trim();
+    if (!chunksPath || !isChunksJsonl(chunksPath)) return sendJson(res, 400, { error: "缺少 <stem>-chunks.jsonl 路径" });
+    if (!fs.existsSync(chunksPath)) return sendJson(res, 400, { error: "文件不存在: " + chunksPath });
+    const rows = loadChunksFile(chunksPath);
+    if (!rows || !rows.length) return sendJson(res, 400, { error: "无法读取分块文件：" + chunksPath });
+    const stem = chunksStem(chunksPath);
+    const outDir = String(body.outDir || "").trim();
+    const saveDir = outDir ? resolveKnowledgeSaveDir(outDir, stem) : resolveKnowledgeSaveDir(path.dirname(chunksPath), stem);
+    const controller = new AbortController();
+    knowledgeJob = { running: true, stem, saveDir, total: rows.length, done: 0, startedAt: new Date().toISOString(), error: null };
+    busy = true;
+    current = { stopped: false, abort: controller };
+    const { log } = newTaskLogger();
+    sendJson(res, 200, { ok: true, started: true, stem, saveDir, total: rows.length });
+    // 响应已返回；任务转入后台执行，进度/结果经 /api/status 暴露
+    runKnowledgeForDocument({
+      chunksPath,
+      saveDir,
+      settings: state.settings,
+      stem,
+      log,
+      stop: current,
+      signal: controller.signal,
+      force: body.force === true,
+      onProgress: (done, total) => {
+        if (knowledgeJob) {
+          knowledgeJob.done = done;
+          knowledgeJob.total = total;
+        }
+      },
+    })
+      .then((kres) => {
+        const s = kres.stats;
+        if (knowledgeJob) {
+          knowledgeJob.running = false;
+          knowledgeJob.done = s.success + s.skipped;
+          knowledgeJob.total = s.totalChunks;
+          knowledgeJob.stats = { success: s.success, failed: s.failed, skipped: s.skipped, knowledgePoints: s.knowledgePoints, relations: s.relations, totalChunks: s.totalChunks, cacheHits: s.cacheHits };
+        }
+        log(`知识提取任务结束：成功 ${s.success}/${s.totalChunks}，知识点 ${s.knowledgePoints}，关系 ${s.relations}`);
+      })
+      .catch((e) => {
+        if (knowledgeJob) {
+          knowledgeJob.running = false;
+          knowledgeJob.error = e.message;
+        }
+        log(`知识提取任务失败：${e.message}`);
+      })
+      .finally(() => {
+        busy = false;
+        current = null;
+      });
+    return;
+  }
+
+  // 提示词预览（零 LLM）：mode=sample 用代表性示例块展示当前设置下的最终提示词；
+  // mode=document 对真实 <stem>-chunks.jsonl 逐块构造将发送的精确提示词。
+  // 预览与执行共用同一 buildKnowledgePrompt / effectiveKnowledgePrompt，杜绝双实现漂移。
+  if (pathname === "/api/knowledge-preview") {
+    const t = state.settings.taskConfig.knowledgeExtraction || {};
+    const prompt = effectiveKnowledgePrompt(state.settings);
+    const base = {
+      ok: true,
+      promptVersion: KNOWLEDGE_PROMPT_VERSION,
+      promptHash: promptHash(prompt),
+      overridden: !!String(t.prompt || "").trim(),
+      knowledgePointLength: Math.max(100, Number(t.knowledgePointLength) || 2000),
+      model: (() => {
+        const m = (state.settings.models || {})[t.modelKey || "primary"] || {};
+        return { key: t.modelKey || "primary", modelId: m.modelId || m.modelName || "", endpointConfigured: !!String(m.endpoint || "").trim() };
+      })(),
+      prompts: [],
+    };
+    const quotaOf = (text) => knowledgeQuotaFor(String(text || "").trim().length, state.settings);
+    const emit = (chunkIndex, text) => {
+      const quota = quotaOf(text);
+      base.prompts.push({ chunkIndex, quota, charLen: String(text || "").trim().length, prompt: buildKnowledgePrompt({ text: String(text || "").trim(), quota, prompt }) });
+    };
+    if (body.mode === "document") {
+      const chunksPath = String(body.chunksPath || "").trim();
+      if (!chunksPath || !fs.existsSync(chunksPath)) return sendJson(res, 400, { error: "分块文件不存在: " + chunksPath });
+      const rows = loadChunksFile(chunksPath);
+      if (!rows || !rows.length) return sendJson(res, 400, { error: "无法读取分块文件：" + chunksPath });
+      const limit = Math.max(1, Math.min(50, Number(body.limit) || 3));
+      const picked = rows.filter((r) => String(r.content || "").trim() && !r.skipGen).slice(0, limit);
+      for (const r of picked) emit(r.index, r.content);
+      base.totalChunks = rows.length;
+    } else {
+      emit(
+        1,
+        "## 3.2 Air-sea CO2 exchange\n\nThe flux of CO2 across the air-sea interface is proportional to the product of the gas transfer velocity and the partial pressure difference. Field studies report transfer velocities of 10-20 cm/h at wind speeds above 10 m/s, though fitted parameter values vary between experiments. This relationship is known as the piston velocity formulation."
+      );
+    }
+    return sendJson(res, 200, base);
+  }
+
+  // 读取最终知识清单（浏览区展示）：给 chunksPath（推 stem）或 stem+outDir（推保存目录）
+  if (pathname === "/api/knowledge-load") {
+    const chunksPath = String(body.chunksPath || "").trim();
+    const outDir = String(body.outDir || "").trim();
+    let stem = String(body.stem || "").trim();
+    let saveDir = outDir;
+    if (!stem && chunksPath) stem = chunksStem(chunksPath);
+    if ((!saveDir || !stem) && chunksPath) {
+      const dir = fs.existsSync(chunksPath) ? path.dirname(chunksPath) : chunksPath;
+      saveDir = resolveKnowledgeSaveDir(dir, stem);
+    }
+    if (!stem || !saveDir) return sendJson(res, 400, { error: "缺少 chunksPath 或 stem/outDir" });
+    saveDir = resolveKnowledgeSaveDir(saveDir, stem); // <stem>-chunks/ → 其所在目录（保存目录根放最终 jsonl）
+    const paths = knowledgePaths(saveDir, stem);
+    const rows = loadKnowledgeFile(paths.final);
+    return sendJson(res, 200, { ok: true, stem, saveDir, final: paths.final, exists: !!rows, rows: rows || [] });
   }
 
   if (pathname === "/api/open-dir") {

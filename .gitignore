@@ -6,3 +6,6 @@ nohup.out
 __pycache__/
 .DS_Store
 server/.enrich-cache.json
+
+# 测试产物（切分输出不入库）
+test/out-final/

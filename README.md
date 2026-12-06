@@ -1,15 +1,19 @@
 # md-chunks-factual · 教材/陈述性文献的 Markdown 切分器（md-chunks 的 factual 专版）
 
 md-chunks-factual 是 [md-chunks](../md-chunks) 按 research / factual 拆分后的 **factual（教材/陈述性著作）专版切分器**：
-**章节优先（chapter-complete-first, section-complete-second）**的确定性切分 + 文献级符号资源 + 类型化引用回溯。
-切分主体**不调用任何模型**（零 LLM）；只有可选的「语义增强」（多义符号消歧）会在开启时调用模型，且只返回结构化决策、不改写正文。
+**大章硬边界 + 章内规划式划分（chapter-complete-first, plan-then-split）**的确定性切分 + 文献级符号资源 + 类型化引用回溯。
+切分主体**不调用任何模型**（零 LLM）；只有可选的「语义增强」（多义符号消歧）与「科学知识提取」
+（自 [chunks-q-factual](../chunks-q-factual) 迁移的 Stage 1，逐块生成科学知识清单）会在开启时调用模型，
+且都只返回结构化结果、不改写正文。
 
 分块产物（`-chunks.jsonl`）是下游 [chunks-q-factual](../chunks-q-factual) 的输入契约；文献级资源（书名、符号表、术语表…）单独落在 `-resources.json`，与块正文严格分离。
+开启知识提取时，另产出 `<stem>-knowledge.jsonl`（最终知识清单：每行一个 chunk 的知识点/关系/章节覆盖）与 `<stem>-knowledge/` 过程量目录。
 
 流水线位置：
 
 ```
-教材 md → 【md-chunks-factual】（切分）→ chunks-q-factual（问题生成）→ q-a（答案生成）
+教材 md → 【md-chunks-factual】（切分 → 可选知识提取）→ chunks-q-factual（问题生成）→ q-a（答案生成）
+                                                      ↘ 知识清单下游任务（读 <stem>-knowledge.jsonl）
 ```
 
 ## 启动
@@ -20,7 +24,7 @@ npm test                              # 离线自测（不联网、不调模型�
 ```
 
 设置页底部的模型区：供应商下拉自动填接口地址、扫描模型（OpenAI 兼容 `/models`）、扫描思考等级（逐候选探测 `reasoning_effort` / `thinking.type` / `enable_thinking` 写法并存为 `reasoningId`）、测试连通性。
-**只有开启「语义增强」时才会真正调用模型**；默认关闭时切分不需要任何模型配置。
+**只有「语义增强」开启或点击「生成知识清单」时才会真正调用模型**；切分流程不需要任何模型配置。
 
 ## 处理流程（Stage 1–7）
 
@@ -28,11 +32,12 @@ npm test                              # 离线自测（不联网、不调模型�
 |---|---|---|
 | 1 结构识别 | 识别文档标题（→ `documentTitle` 元数据）与文献级资源（符号表 / 命名示例 / 目录 / 前言 / 致谢 / 索引…），连同原文、行号、来源、状态、置信度保留 | `server/docstruct.js` |
 | 2 文献级资源 | 从符号表解析全局符号注册表：一个符号允许多个定义；畸形行（缺符号 / 缺定义 / 一行多义）保守标记，不臆造关联 | `server/symbols.js` |
-| 3 章优先切分 | 章 / 附录为硬边界，章内以一级小节为原子单位装箱，标题亲和、超长节内部再切 Part i/N | `server/segment.js` |
+| 3 规划式切分 | 大章硬边界（压平 md 按多级编号顶层数字归大章）；章内按总长度规划块数 K = ceil(L/max) 均衡归组（允许跨节、小节原子），标题亲和、超长节均衡再切 Part i/N | `server/segment.js` |
 | 4 可选语义增强 | 仅对「多义符号」做 LLM 消歧（默认关闭；结构化决策 / 允许弃权 / 缓存 / 限流 / 失败回退） | `server/enrich.js` |
 | 5 逐块引用 | 每块只附块内真正用到的符号定义（`symbolRefs`）；类型化引用索引回溯 Eq/Sec/Fig/Table/Appendix（`premise` / `premiseRefs` / `unresolvedRefs`） | `server/refindex.js` |
 | 6 完整性校验 | 章边界、标题不孤立、正文无丢失（文本按原文行切片，行号可追溯） | `server/segment.js` + 自测 |
 | 7 输出 | `-chunks.jsonl` / `-chunks.md` / `-resources.json` / `-refs.json` / `-chunks-meta.json` | `server/pipeline.js`、`server/review.js` |
+| 8 知识提取（独立入口）| 浏览区「生成知识清单（LLM）」按钮 / CLI 对每个最终 chunk 跑「科学内容分析与知识提取」（Stage 1，自 chunks-q-factual 迁移）→ `<stem>-knowledge.jsonl` + `<stem>-knowledge/` 过程量；**不在处理流程内自动执行**；清单已最新时跳过（0 次模型调用） | `server/knowledge.js`、`server/knowledge-pipeline.js` |
 
 ## 从 md 到 chunks（完整流程）
 
@@ -59,20 +64,21 @@ npm test                              # 离线自测（不联网、不调模型�
    勾选「覆盖已存在分块文件」后，已切分条目也会重切。
 5. **开始处理**：逐文件串行（可设逐文件间隔），支持「暂停/继续」「停止」；停止会在当前文献收尾时清理本次未完成的新产物（重划分时保留输入 jsonl 本身）。
    **处理日志带时间**：每条日志 `HH:MM:SS`（本地时区），服务端每个阶段（读取/结构识别/切分/引用/落盘）各自带时间戳；另有「队列开始 / 队列结束」与每项「本项用时」，可直接判断任务是在排队还是已完成。
-6. **处理中做什么**：剥离 References → 结构识别（书名/资源）→ 章优先切分 → 逐块符号引用 → 类型化引用回溯 → 落盘（详见上表）。
+6. **处理中做什么**：剥离 References → 结构识别（书名/资源）→ 规划式切分 → 逐块符号引用 → 类型化引用回溯 → 落盘（详见上表）。处理流程零模型调用；知识提取请用浏览区「生成知识清单」按钮单独执行。
 7. **浏览校验**：浏览区填 md 路径 + 输出目录 →「浏览」：优先读已有 `-chunks.jsonl`（结构信息取自 meta）；没有就按当前设置即时重切。页面展示**文档结构（标题/资源/符号统计）**、思路树、块列表（章节路径 / 原文行号 / 前提 / 符号 / 未解析引用）与全文（可渲染 LaTeX）。
    注意：浏览的即时重切只写 `-chunks.jsonl` / `-chunks.md`，**不写 meta / resources / refs**，任务清单仍显示「待处理」——要正式产物请走「开始处理」。
-8. **交给下游**：chunks-q-factual 读 `<stem>-chunks.jsonl` 生成问题；本工具不分配提问角度（GA）、不做角色分类（`role` 固定 `"other"`、`skipGen` 固定 `false`）。
+8. **交给下游**：chunks-q-factual 读 `<stem>-chunks.jsonl` 生成问题；本工具不分配提问角度（GA）、不做角色分类（`role` 固定 `"other"`、`skipGen` 固定 `false`）。若开启了知识提取，`<stem>-knowledge.jsonl` 可直接供知识清单下游任务使用（textbook / chunk 编号 / 章节覆盖 / 知识点一个文件读全）。
 
-## 切分语义（章节优先）
+## 切分语义（大章硬边界 + 章内规划式划分）
 
-1. **章/附录是硬边界**：数字编号（`1. Introduction`）、`Chapter N`、`Appendix A/B` 都识别为章级单元；块绝不跨章，短章宁可短也不与邻章合并。
-2. **章标题跟随正文**：章标题永远与本章第一段正文同块；只有标题没有正文的"空小节"并入下一个正文单元，**不单独成块、也不留在上一块块尾**。
-3. **章内小节优先**：以章内一级小节为原子单位（连同其子小节、公式、表格），小段累积到 ≥ min 才成块；`min ≤ 小节 ≤ max` 的小节整体成块，绝不拆开。
-4. **超长小节内部再切**：段落 → 句子 → 定长兜底；公式/表格为原子单元；块带 `Part i/N` 标注；切分点若正好落在小标题前，标题会移到下一块开头。
-5. **文末剩余小节**并入最后一块（≤ max 时）。
+1. **大章是硬边界**：数字编号章（`1. Introduction`）、`Chapter N`、`Appendix A/B`、`第 N 章` 识别为大章；块绝不跨大章，短章宁可短也不与邻章合并。
+   压平的 md（全部标题同一层级、多级编号如 `1.2.1: …`）按多级编号的**顶层数字**归大章；单数字编号（多为列表项被提升为标题）与无编号标题（Intermezzo 等）并入当前大章；`Chapter N`/`第 N 章` 式标题作前瞻边界（其后小节键变化即开新章）。
+2. **章内先规划后划分**：按章内总长度 L 定最少块数 K = ceil(L / max)（每块尽量长），以均衡划分（最小化最大块）把一级小节归组——**章内允许跨小节边界**，小节保持原子不拆开；极端短尾块由此避免。
+3. **章标题跟随正文**：章标题永远与本章第一段正文同块；只有标题没有正文的"空小节"并入下一个正文单元，**不单独成块、也不留在上一块块尾**。
+4. **超长小节内部再切**：单个小节 > max 时段落 → 句子 → 定长兜底**均衡**切分（消除 < min 短尾）；公式/表格为原子单元；块带 `Part i/N` 标注；切分点若正好落在小标题前，标题会移到下一块开头。
+5. **短块兜底**：末尾仍 < min 的块并入相邻块（≤ max、同大章内；Part 块不参与合并）。
 
-块摘要按真实层级生成（`章 > 节`，多节块用 `;` 连接），不再把互不相关的标题串成一条。
+块摘要按真实层级生成（`章 > 节`，跨节块用 `;` 连接全部小节标题）。
 
 ## 文献级资源与符号引用
 
@@ -112,6 +118,40 @@ npm test                              # 离线自测（不联网、不调模型�
 - **日志**：`meta.enrichment` 记录每次调用的任务/符号/模型/耗时/决策/错误（**不含 API Key**）。
 - **回退**：模型不可用、超时或返回不可解析时保持确定性结果（`ambiguous`），流程不中断。
 
+## 可选科学知识提取（自 chunks-q-factual 迁移）
+
+对每个**最终 chunk** 的正文跑一次「科学内容分析与知识提取」（Stage 1，提示词 `KNOWLEDGE_ANALYSIS_PROMPT_EN` 逐字迁移），
+产出结构化 **Scientific Knowledge Inventory**：块概览 + 知识点（`proposition`、`knowledge_type`、`scientific_significance`、
+`generalizability`、`quantitative_status`、`independent_value` + 逐字 `source_evidence` 与 `key_entities/variables/processes` 锚点）
++ 块内显式关系（`source/target/relationship/relation_type/direction/evidence`）。校验规则（枚举白名单、重复 id 剔除、
+证据逐字匹配过滤、悬空关系剔除）与源项目 `normalizeInventory` 完全一致。
+
+- **独立入口（唯一 UI 按钮）**：浏览区「生成知识清单（LLM）」；处理流程零模型调用，切分产物与流程完全不变。重复保护：全部块已生成且缓存一致时立即跳过提取（0 次模型调用）；部分完成时只补缺失/失败块。
+- **配额软引导**：每 N 字符（`knowledgePointLength`，默认 2000）约 1 个知识点，经 `{{number}}` 注入提示词；只作引导，不是输出上限。
+- **输出布局**（保存目录 = 用户设置的输出目录）：
+
+  ```text
+  <保存目录>/
+    <stem>-knowledge.jsonl      最终知识清单（每行一个 chunk：textbook / chunkIndex / sections / knowledge / relations）
+    <stem>-knowledge/           过程量子目录
+        knowledge-<i>-<hash>-knowledge-v1.json   逐块提取缓存（断点续跑）
+        manifest.json          文档身份 / 模型 / 提示词版本 / 计数（不含 API Key）
+        extraction-stats.json  总量 / 按类型·显著性·普适性·定量分桶 / token 用量
+        extraction-audit.md    逐块配额、状态、剔除数、错误、token、耗时
+        relations.jsonl        显式关系（带所属块上下文，scope=within_chunk）
+  ```
+
+- **最终 jsonl 行结构**（下游唯一入口，一个文件可读全貌）：
+  `textbook`（文献标题）+ `documentId`（stem）+ `chunkIndex`（阿拉伯数字编号）/`chunkId`（`chunk-001`）+
+  `sections`（涵盖章节：`chapter`/`chapterPath`/`sectionPath`/`headings`/`part`）+
+  `chunkOverview` + `knowledge[]` + `relations[]` + `extractionStatus`（`success`/`failed`/`skipped`）+ `contentHash`。
+- **缓存与续跑**：逐块结果按「内容哈希 + 提示词哈希 + 模型 + 配额 + 温度」缓存；任一变化自动失效重提取；
+  中断后重跑直接复用已完成块；失败块不写缓存、重跑自动重试，**单块失败不影响其余块与分块产物**。
+- **提示词编辑与预览**：设置页可编辑提取提示词（留空 = 内置默认）、一键恢复默认；「预览最终提示词」零 LLM，
+  与执行共用同一构造（`buildKnowledgePrompt`），已浏览文献时按真实前 3 块构造精确提示词。
+- **独立运行**：浏览区「生成知识清单」对已有分块单独提取；CLI `scripts/run-knowledge.js`；
+  不重跑切分（消费 `-chunks.jsonl`），`-chunks.md` / `-chunks.jsonl` 等原有产物不被修改。
+
 ## 产物（内容纯英文）
 
 | 文件 | 内容 |
@@ -121,12 +161,15 @@ npm test                              # 离线自测（不联网、不调模型�
 | `<stem>-resources.json` | `documentTitle` + `resources[]`（标题/原文/行号/状态/置信度/父子关系）+ `symbols[]`（含多定义）+ `unresolvedSymbolRows[]` + `tables[]` + `structure.chapters[]` + `counts` |
 | `<stem>-refs.json` | 参考文献快照（仅 md 切分入口写；重划分保留原文件） |
 | `<stem>-chunks-meta.json` | 运行元数据：`tool` / `version` / `stem` / `input` / `outDir` / `docProfile` / `logicTree` / `taskConfig` / `documentTitle` / `resources`（摘要） / `structure`（章节） / `enrichment`（调用日志） / `counts` / `files`；重划分另含 `rechunkOf` / `before` |
+| `<stem>-knowledge.jsonl` | 可选知识提取最终产物：每行一个 chunk 的知识清单（`textbook` / `chunkIndex` / `sections` / `knowledge[]` / `relations[]` / `extractionStatus`） |
+| `<stem>-knowledge/` | 可选知识提取过程量：逐块缓存 / `manifest.json` / `extraction-stats.json` / `extraction-audit.md` / `relations.jsonl` |
 
 `charLen` 只度量**原始块正文**，不含前提、符号定义等补充区；`content` 只含原文，符号定义与引用信息全部在独立字段。
 
 ## 兼容性
 
 - 下游 chunks-q-factual 依赖的字段（`index`/`summary`/`charLen`/`content`/`role`/`skipGen`/`premise`/`premiseRefs`）**名称与语义不变**，新增字段为纯增量，旧代码忽略即可。
+- 知识提取为**纯增量可选功能**：不改变 `-chunks.jsonl` / `-chunks.md` 等既有产物，不修改切分设置，默认关闭时零模型调用；提取失败只影响 `<stem>-knowledge.jsonl` 中对应块的状态标记，分块产物照常有效。
 - `premiseRefs` 仍含 `name` 与 `chunkIndex`；`chunkIndex` 为引用对象所在块号（找不到所属块时为 `null`，此时凭 `source.lineRange` 定位）。
 - 行号 `sourceRange` 为原始 md 的 1 基行号，便于人工核对；`-resources.json` 的 `lineRange` 同一坐标。
 
@@ -134,10 +177,12 @@ npm test                              # 离线自测（不联网、不调模型�
 
 | 设置 | 作用 |
 |---|---|
-| 切分最小 / 最大长度 | 章内装箱的 min / max（字符），详见「切分语义」 |
+| 切分最小 / 最大长度 | min = 均衡下限与短块合并线；max = 单块硬上限（章内规划块数 K = ceil(L/max)），详见「切分语义」 |
 | 上下文 tokens、预留输出 tokens、每 N 字符 1 问、字符/token | 「按上下文自动计算切分长度」的输入（另有 chunks-q 8192 tokens 硬顶） |
 | 前提回溯 / 前提包上限 | 类型化引用回溯开关；每块前提字符上限（0 或关 = 不生成前提） |
 | 语义增强 / 增强调用上限 | 可选 LLM 多义符号消歧；默认关闭（关闭时零模型调用） |
+| 知识提取生成入口 | 浏览区「生成知识清单（LLM）」按钮（唯一 UI 入口；CLI：`run-knowledge.js` / `run-files.js --knowledge`）；清单已最新时自动跳过（0 次模型调用） |
+| 知识提取配额 / 并发 / 重试 / 超时 / 缓存 | 每 N 字符约 1 知识点（软引导）；并发块数；每块重试次数；单次调用超时；逐块缓存开关 |
 | 仅切分前 N 块 | 调试用（0 = 全部） |
 | 逐文件间隔 | 批量处理时两篇之间的等待秒数 |
 | 覆盖已存在分块文件 | 已切分的条目也重切 |
@@ -145,11 +190,14 @@ npm test                              # 离线自测（不联网、不调模型�
 ## CLI
 
 ```bash
-node scripts/run-files.js <md 或 -chunks.jsonl...> --out <输出目录> [--force] [--limit N]
+node scripts/run-files.js <md 或 -chunks.jsonl...> --out <输出目录> [--force] [--limit N] [--knowledge] [--knowledge-point-length N]
+node scripts/run-knowledge.js <stem>-chunks.jsonl [--out <保存目录>] [--knowledge-point-length N] [--force]
 npm test
 ```
 
-`--out` **必填**，含义与 Web 的「输出目录」一致（md → `<out>/<stem>-chunks/`；jsonl → 直接写进 `<out>`）。其余参数沿用 `server/state.json` 里的设置，`--force` / `--limit` 仅对本次运行临时覆盖、不回写配置文件。
+`--out` **必填**（run-files），含义与 Web 的「输出目录」一致（md → `<out>/<stem>-chunks/`；jsonl → 直接写进 `<out>`）。其余参数沿用 `server/state.json` 里的设置，`--force` / `--limit` 仅对本次运行临时覆盖、不回写配置文件。
+`--knowledge`：切分完成后逐篇执行知识提取（最终 `<stem>-knowledge.jsonl` 直接落 `--out` 目录，过程量落 `<stem>-knowledge/`）。
+`run-knowledge.js`：对已有 `-chunks.jsonl` **只**跑知识提取（不重切分）；API Key 可用环境变量 `KNOWLEDGE_API_KEY` 临时注入（不落盘）。
 
 ## 端口约定（家族）
 
