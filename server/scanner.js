@@ -43,6 +43,17 @@ function chunksStem(inputPath) {
 }
 
 /**
+ * 输出目录留空时的默认产物根目录：
+ * md-clean 产物约定为 <stem>-cleaned/<stem>-processed.md——此时产物与 cleaned 目录同级
+ *（教材文件夹下，如 <教材文件夹>/<stem>-processed-chunks/）；否则与输入同级。
+ */
+function defaultChunksOutDir(inputPath) {
+  const dir = path.dirname(String(inputPath));
+  if (/-cleaned$/i.test(path.basename(dir))) return path.dirname(dir);
+  return dir;
+}
+
+/**
  * 次级扫描：递归遍历 root（含 root 自身），收集「同目录同时存在 <stem>-chunks.md 与
  * <stem>-chunks.jsonl」的文件夹。每对产物生成一条重划分任务：输入 = -chunks.jsonl，
  * 输出目录 = 该文件夹。
@@ -117,7 +128,7 @@ function scanFiles(files, outputDir) {
       status = fs.existsSync(inputPath) ? "ready" : "missing";
     } else if (/\.md$/i.test(base)) {
       stem = base.replace(/\.md$/i, "");
-      outDir = outputDir ? path.join(outputDir, stem + "-chunks") : path.join(dir, stem + "-chunks");
+      outDir = outputDir ? path.join(outputDir, stem + "-chunks") : path.join(defaultChunksOutDir(inputPath), stem + "-chunks");
       if (isChunksMd(inputPath)) {
         status = "error";
         skipReason = "输入是分块产物（*-chunks.md）；如需重新划分请提供对应的 -chunks.jsonl";
@@ -181,6 +192,7 @@ module.exports = {
   isChunksJsonl,
   isChunksMd,
   chunksStem,
+  defaultChunksOutDir,
   scanRoot,
   scanFiles,
   outputPaths,

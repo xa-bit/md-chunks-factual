@@ -49,7 +49,7 @@ npm test                              # 离线自测（不联网、不调模型�
 
      | 输入 | 输出目录 | 产物位置 |
      |---|---|---|
-     | md | 留空 | `<md 所在目录>/<stem>-chunks/` |
+     | md | 留空 | 输入在 `<stem>-cleaned/` 内 → 与 cleaned 同级（教材文件夹）/`<stem>-chunks/`；否则 `<md 所在目录>/<stem>-chunks/` |
      | md | 目录 `D` | `D/<stem>-chunks/` |
      | `*-chunks.jsonl` | 留空 | jsonl 所在文件夹（原地更新） |
      | `*-chunks.jsonl` | 目录 `D` | 直接写进 `D`（不再套 `<stem>-chunks/`） |
@@ -127,6 +127,7 @@ npm test                              # 离线自测（不联网、不调模型�
 证据逐字匹配过滤、悬空关系剔除）与源项目 `normalizeInventory` 完全一致。
 
 - **独立入口（唯一 UI 按钮）**：浏览区「生成知识清单（LLM）」；处理流程零模型调用，切分产物与流程完全不变。重复保护：全部块已生成且缓存一致时立即跳过提取（0 次模型调用）；部分完成时只补缺失/失败块。
+- **Stage 2 个体可问性评估**（忠实迁移自 chunks-q-factual Step 2）：`keepAssessment` 开启时（默认开），每块在提取后追加一次独立评估调用，为每个知识点判定 `eligible / conditional / exclude` + 理由，写入知识点的 `individualAssessment` 字段并在浏览界面以徽章展示（值得保留 / 需上下文 / 建议舍弃）；失败不放弃 Stage 1 结果，独立 keep 缓存层断点续跑。开启后每块调用次数 ×2。
 - **配额软引导**：每 N 字符（`knowledgePointLength`，默认 2000）约 1 个知识点，经 `{{number}}` 注入提示词；只作引导，不是输出上限。
 - **输出布局**（保存目录 = 用户设置的输出目录）：
 
@@ -137,7 +138,7 @@ npm test                              # 离线自测（不联网、不调模型�
         knowledge-<i>-<hash>-knowledge-v1.json   逐块提取缓存（断点续跑）
         manifest.json          文档身份 / 模型 / 提示词版本 / 计数（不含 API Key）
         extraction-stats.json  总量 / 按类型·显著性·普适性·定量分桶 / token 用量
-        extraction-audit.md    逐块配额、状态、剔除数、错误、token、耗时
+        extraction-audit.md    逐块配额、状态、点数、delivery（ok / under N/M 低产标记）、剔除数、错误、token、耗时、缓存 hit/miss（skipped 块也入账）
         relations.jsonl        显式关系（带所属块上下文，scope=within_chunk）
   ```
 
@@ -147,8 +148,13 @@ npm test                              # 离线自测（不联网、不调模型�
   `chunkOverview` + `knowledge[]` + `relations[]` + `extractionStatus`（`success`/`failed`/`skipped`）+ `contentHash`。
 - **缓存与续跑**：逐块结果按「内容哈希 + 提示词哈希 + 模型 + 配额 + 温度」缓存；任一变化自动失效重提取；
   中断后重跑直接复用已完成块；失败块不写缓存、重跑自动重试，**单块失败不影响其余块与分块产物**。
-- **提示词编辑与预览**：设置页可编辑提取提示词（留空 = 内置默认）、一键恢复默认；「预览最终提示词」零 LLM，
-  与执行共用同一构造（`buildKnowledgePrompt`），已浏览文献时按真实前 3 块构造精确提示词。
+- **低产重试（under-delivered retry）**：点数低于 `max(2, ceil(配额/4))` 视为交付不足——
+  含「截断 JSON 被括号修补救回且点数过低」的情形（`finish_reason=length` 的典型症状）——
+  自动追加细化粒度指令重试一次（每个公式/推导步骤/定义/假设各成独立知识点）；重试后仍不足则接受结果，
+  但在审计表 delivery 列与 stats/manifest 的 `underDelivered` 计数中标记，便于定位数学推导密集型章节的低产块。
+- **提示词编辑与预览**：设置页可编辑提取提示词（留空 = 内置默认）、一键恢复默认；「预览提示词模板」零 LLM，
+  直接展示运行时实际使用的统一模板原文（`effectiveKnowledgePrompt`，编辑版优先），附 `{{number}}`/`{{text}}`
+  占位符注入说明与注入示例；预览与执行共用同一定义，杜绝双实现漂移。
 - **独立运行**：浏览区「生成知识清单」对已有分块单独提取；CLI `scripts/run-knowledge.js`；
   不重跑切分（消费 `-chunks.jsonl`），`-chunks.md` / `-chunks.jsonl` 等原有产物不被修改。
 
@@ -182,6 +188,7 @@ npm test                              # 离线自测（不联网、不调模型�
 | 前提回溯 / 前提包上限 | 类型化引用回溯开关；每块前提字符上限（0 或关 = 不生成前提） |
 | 语义增强 / 增强调用上限 | 可选 LLM 多义符号消歧；默认关闭（关闭时零模型调用） |
 | 知识提取生成入口 | 浏览区「生成知识清单（LLM）」按钮（唯一 UI 入口；CLI：`run-knowledge.js` / `run-files.js --knowledge`）；清单已最新时自动跳过（0 次模型调用） |
+| 个体可问性评估（Stage 2） | `keepAssessment`（默认开）：每块额外 1 次调用，逐知识点 eligible/conditional/exclude + 理由 → `individualAssessment` 字段；失败不放弃提取结果 |
 | 知识提取配额 / 并发 / 重试 / 超时 / 缓存 | 每 N 字符约 1 知识点（软引导）；并发块数；每块重试次数；单次调用超时；逐块缓存开关 |
 | 仅切分前 N 块 | 调试用（0 = 全部） |
 | 逐文件间隔 | 批量处理时两篇之间的等待秒数 |

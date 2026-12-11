@@ -24,10 +24,13 @@ const { processInParallel, nowIso } = require("./util");
 const { preflightModel, newTokenStats } = require("./llm");
 const {
   KNOWLEDGE_PROMPT_VERSION,
+  INDIVIDUAL_ASSESSMENT_PROMPT_VERSION,
   knowledgeQuotaFor,
+  underDeliveryThreshold,
   effectiveKnowledgePrompt,
   promptHash,
   extractKnowledgeForChunk,
+  assessKnowledgeForChunk,
 } = require("./knowledge");
 
 /** 过程量缓存版本：字段语义变化时递增（旧缓存文件名自然失配） */
@@ -172,7 +175,15 @@ function mergeTokenStats(statsList) {
 
 function buildStats({ rows, auditEntries, quotaN, cacheHits, durationSec }) {
   const points = rows.flatMap((r) => r.knowledge || []);
+  const assessed = points.filter((p) => p.individualAssessment);
+  const byKeepDisposition = {};
+  for (const p of assessed) {
+    const d = String(p.individualAssessment.disposition || "unknown");
+    byKeepDisposition[d] = (byKeepDisposition[d] || 0) + 1;
+  }
   return {
+    keepAssessed: assessed.length,
+    byKeepDisposition,
     totalChunks: rows.length,
     success: rows.filter((r) => r.extractionStatus === "success").length,
     failed: rows.filter((r) => r.extractionStatus === "failed").length,
@@ -185,6 +196,8 @@ function buildStats({ rows, auditEntries, quotaN, cacheHits, durationSec }) {
     relations: rows.reduce((n, r) => n + (r.relations || []).length, 0),
     tokens: mergeTokenStats(auditEntries.map((a) => a.tokens)),
     cacheHits,
+    // 低产块：点数低于 underDeliveryThreshold 且重试后仍不足（审计 delivery 列以 "under" 开头）
+    underDelivered: auditEntries.filter((a) => typeof a.delivery === "string" && a.delivery.startsWith("under")).length,
     quota: { mode: "character-to-knowledge-point", knowledgePointLength: quotaN, note: "配额只引导知识提取（软引导，非输出上限）" },
     durationSec,
   };
@@ -200,8 +213,8 @@ function buildAuditMarkdown({ stem, modelId, promptVersion, promptHashStr, quota
   lines.push(`- Chunks: ${stats.totalChunks} · success ${stats.success} · failed ${stats.failed} · skipped ${stats.skipped} · cache hits ${stats.cacheHits}`);
   lines.push(`- Knowledge points: ${stats.knowledgePoints} · relations: ${stats.relations} · tokens: ${stats.tokens.totalTokens}（prompt ${stats.tokens.promptTokens} / completion ${stats.tokens.completionTokens}）`);
   lines.push("");
-  lines.push("| chunk | at | chars | quota | status | points | relations | dropped | tokens (p/c) | ms | cache | error |");
-  lines.push("|---|---|---|---|---|---|---|---|---|---|---|---|");
+  lines.push(`| chunk | at | chars | quota | status | points | delivery | relations | dropped | keep (e/c/x) | tokens (p/c) | ms | cache | error |`);
+  lines.push("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
   for (const a of auditEntries) {
     const cells = [
       a.chunkIndex,
@@ -210,8 +223,10 @@ function buildAuditMarkdown({ stem, modelId, promptVersion, promptHashStr, quota
       a.quota ?? "-",
       a.status,
       a.points ?? "-",
+      a.delivery ?? "-",
       a.relations ?? "-",
       a.dropped ?? "-",
+      a.keep ?? "-",
       a.tokens ? `${a.tokens.promptTokens}/${a.tokens.completionTokens}` : "-",
       a.ms ?? "-",
       a.cached ? "hit" : a.status === "success" ? "miss" : "-",
@@ -248,6 +263,8 @@ function resolveExtractionContext(settings) {
       retries: Math.max(0, Math.min(3, Number(cfg.retries) ?? 1)),
       concurrency: Math.max(1, Math.min(8, Number(cfg.concurrency) || 1)),
       cache: cfg.cache !== false,
+      keepAssessment: cfg.keepAssessment !== false, // Stage 2 个体可问性评估（eligible/conditional/exclude）
+      jsonMode: cfg.jsonMode === true,
       promptOverride: cfg.prompt || "",
     },
     model: modelCfg,
@@ -320,7 +337,55 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
     return { chunk, contentHash: cHash, quota: payload.quota, inventory: payload.inventory, prompt: payload.prompt || "", cached: true, tokens: null, ms: null };
   };
 
-  // 重复处理保护：先整遍查缓存——全部块都已生成过（清单已是最新）时立即跳过，0 次模型调用
+  /**
+   * Stage 2 个体可问性评估（keepAssessment 开启时）：对清单中每个知识点判定
+   * eligible / conditional / exclude + 理由，附着到知识点（individualAssessment 字段）。
+   * 独立 keep 缓存层（内容+评估提示词版本+jsonMode 变化自动失效）；评估失败不放弃 Stage 1 结果。
+   */
+  const attachKeep = async (chunk, inventory, cHash, chunkTokens) => {
+    if (!ctx.cfg.keepAssessment || !inventory || !Array.isArray(inventory.points) || !inventory.points.length) return null;
+    const keepKey = md5([cHash, INDIVIDUAL_ASSESSMENT_PROMPT_VERSION, ctx.cfg.jsonMode ? 1 : 0].join("|"));
+    const keepFile = path.join(paths.partsDir, `keep-${chunk.index}-${String(cHash).slice(0, 8)}-keep-v1.json`);
+    let assessments = null;
+    try {
+      const data = JSON.parse(fs.readFileSync(keepFile, "utf8"));
+      if (data && data.chunkIndex === chunk.index && data.keepKey === keepKey && Array.isArray(data.assessments)) assessments = data.assessments;
+    } catch {
+      /* 无 keep 缓存 */
+    }
+    let ms = null;
+    if (!assessments) {
+      const keepStarted = Date.now();
+      const res = await assessKnowledgeForChunk({
+        chunk,
+        inventory,
+        settings,
+        model: ctx.model,
+        callModel,
+        tokens: chunkTokens,
+        log,
+        stop,
+        signal,
+        jsonMode: ctx.cfg.jsonMode === true,
+      });
+      assessments = res.assessments;
+      ms = Date.now() - keepStarted;
+      try {
+        fs.writeFileSync(keepFile, JSON.stringify({ chunkIndex: chunk.index, keepKey, contentHash: cHash, promptVersion: INDIVIDUAL_ASSESSMENT_PROMPT_VERSION, savedAt: nowIso(), assessments }), "utf8");
+      } catch {
+        /* keep 缓存写失败不影响主流程 */
+      }
+      log(`  块 ${chunk.index} 个体评估完成（${assessments.length} 知识点）`);
+    }
+    const byNode = new Map(assessments.map((a) => [a.node_id, a]));
+    for (const p of inventory.points) {
+      const a = byNode.get(p.id);
+      if (a) p.individualAssessment = { disposition: a.disposition, reason: a.reason };
+    }
+    return { ms };
+  };
+
+  // 重复处理保护：先整遍查缓存——全部块都已生成过（清单已是最新）时跳过 Stage 1，0 次提取调用
   const results = [];
   const pendingChunks = [];
   for (const chunk of todo) {
@@ -328,8 +393,34 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
     if (hit) results.push(hit);
     else pendingChunks.push(chunk);
   }
-  if (todo.length > 0 && results.length === todo.length) {
-    log(`知识清单已是最新（全部 ${todo.length} 块命中缓存）：跳过提取，0 次模型调用`);
+
+  // Stage 2 个体评估：对已命中的缓存结果同样补评估（独立 keep 缓存层；评估失败不影响提取结果）
+  const keepCalls = { n: 0 };
+  if (ctx.cfg.keepAssessment && results.length) {
+    await processInParallel(
+      results,
+      async (r) => {
+        if (stop.stopped) return r;
+        const tokens = newTokenStats();
+        try {
+          const keepRes = await attachKeep(r.chunk, r.inventory, r.contentHash, tokens);
+          if (keepRes) keepCalls.n++;
+          r.tokens = tokens.calls ? tokens : r.tokens;
+        } catch (e) {
+          r.keepError = e.message;
+          log(`  块 ${r.chunk.index} 个体评估失败（不影响知识清单）：${e.message}`);
+        }
+        return r;
+      },
+      ctx.cfg.concurrency
+    );
+  }
+
+  if (todo.length > 0 && pendingChunks.length === 0) {
+    log(
+      `知识清单已是最新（全部 ${todo.length} 块命中 Stage 1 缓存）` +
+        (ctx.cfg.keepAssessment ? `：个体评估 ${keepCalls.n ? `补评 ${keepCalls.n} 块` : "全部命中缓存，0 次调用"}` : "：跳过提取，0 次模型调用")
+    );
   }
 
   const moreResults = await processInParallel(
@@ -337,13 +428,22 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
     async (chunk) => {
       if (stop.stopped) return { chunk, error: new Error("已停止"), stopped: true };
       const hit = tryCache(chunk);
-      if (hit) return hit;
+      const chunkTokens = newTokenStats(); // 逐块用量统计（Stage 1 + Stage 2 个体评估共用；供审计汇总）
+      const chunkStarted = Date.now();
+      if (hit) {
+        let keepError = null;
+        try {
+          await attachKeep(chunk, hit.inventory, hit.contentHash, chunkTokens);
+        } catch (e) {
+          keepError = e.message; // 评估失败不放弃已缓存的 Stage 1 结果
+          log(`  块 ${chunk.index} 个体评估失败（不影响知识清单）：${e.message}`);
+        }
+        return { ...hit, tokens: chunkTokens.calls ? chunkTokens : null, ms: null, keepError };
+      }
       const body = String(chunk.content || "").trim();
       const cHash = contentHashOf(body);
       const cacheKey = cacheKeyFor({ contentHash: cHash, ...ctx.cacheKeyBase });
       const cacheFile = path.join(paths.partsDir, knowledgeCacheFileName(chunk.index, cHash));
-      const chunkTokens = newTokenStats(); // 逐块用量统计（byStage 按 stage 记录；供 manifest/审计汇总）
-      const chunkStarted = Date.now();
       let extracted;
       try {
         extracted = await extractKnowledgeForChunk({
@@ -362,8 +462,16 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
         if (stop.stopped) return { chunk, error: e, stopped: true };
         return { chunk, error: e };
       }
+      // Stage 2 个体评估（keepAssessment 开启时）：评估失败不影响已完成的提取结果
+      let keepError = null;
+      try {
+        await attachKeep(chunk, extracted.inventory, cHash, chunkTokens);
+      } catch (e) {
+        keepError = e.message;
+        log(`  块 ${chunk.index} 个体评估失败（不影响知识清单）：${e.message}`);
+      }
       const ms = Date.now() - chunkStarted;
-      // 该块成功即刻落盘缓存（断点续跑：中断后重跑直接命中）
+      // 该块成功即刻落盘缓存（断点续跑：中断后重跑直接命中；缓存含个体评估结果）
       if (ctx.cfg.cache) {
         writeKnowledgeCache(cacheFile, {
           chunkIndex: chunk.index,
@@ -387,6 +495,9 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
         cached: false,
         tokens: chunkTokens,
         ms,
+        keepError,
+        underDelivered: !!extracted.underDelivered,
+        salvaged: !!extracted.salvaged,
       };
     },
     ctx.cfg.concurrency,
@@ -397,6 +508,10 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
 
   // 组装最终行（skipped + success + failed），失败的块标记后继续
   const rows = [...preRows.values()];
+  // skipped 块（空正文/skipGen）同样进审计表，保证逐块记账口径完整
+  for (const [idx, row] of preRows) {
+    auditEntries.push({ chunkIndex: idx, charLen: row.charLen ?? 0, quota: null, status: "skipped", error: "", tokens: null, ms: null, cached: false, dropped: null, points: null, relations: null, keep: null, delivery: "-", at: nowIso() });
+  }
   for (let i = 0; i < results.length; i++) {
     const r = results[i];
     const chunk = r.chunk;
@@ -406,11 +521,20 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
     if (r instanceof Error || r.error) {
       const err = r.error || r;
       log(`  块 ${chunk.index} 提取失败：${err.message}`);
-      auditEntries.push({ chunkIndex: chunk.index, charLen: String(chunk.content || "").length, quota: null, status: "failed", error: err.message, tokens: null, ms: null, cached: false, dropped: null, points: null, relations: null, at: nowIso() });
+      auditEntries.push({ chunkIndex: chunk.index, charLen: String(chunk.content || "").length, quota: null, status: "failed", error: err.message, tokens: null, ms: null, cached: false, dropped: null, points: null, relations: null, keep: r.keepError ? "failed" : null, delivery: "-", at: nowIso() });
       rows.push(buildKnowledgeRow({ chunk, stem, documentTitle, quota: null, status: "failed", error: err.message, contentHash: contentHashOf(String(chunk.content || "").trim()) }));
       continue;
     }
     const status = "success";
+    const delivery = r.underDelivered ? `under ${r.inventory.points.length}/${underDeliveryThreshold(r.quota)}${r.salvaged ? "（截断救回）" : ""}` : r.salvaged ? `ok（截断救回）` : "ok";
+    const keepTally = { eligible: 0, conditional: 0, exclude: 0 };
+    let keepAssessed = 0;
+    for (const p of r.inventory.points) {
+      if (p.individualAssessment) {
+        keepAssessed++;
+        keepTally[p.individualAssessment.disposition] = (keepTally[p.individualAssessment.disposition] || 0) + 1;
+      }
+    }
     auditEntries.push({
       chunkIndex: chunk.index,
       charLen: String(chunk.content || "").length,
@@ -419,14 +543,17 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
       points: r.inventory.points.length,
       relations: r.inventory.relations.length,
       dropped: r.inventory.dropped.length,
+      keep: ctx.cfg.keepAssessment ? `${keepTally.eligible}/${keepTally.conditional}/${keepTally.exclude}${keepAssessed < r.inventory.points.length ? `（${r.keepError ? "评估失败" : "未评满"}）` : ""}` : "off",
       tokens: r.tokens,
       ms: r.ms,
       cached: r.cached,
-      error: "",
+      delivery,
+      error: r.keepError ? `个体评估失败：${r.keepError}` : "",
       at: nowIso(),
     });
     rows.push(buildKnowledgeRow({ chunk, stem, documentTitle, quota: r.quota, result: { inventory: r.inventory }, status, cached: r.cached, contentHash: r.contentHash }));
   }
+  auditEntries.sort((a, b) => a.chunkIndex - b.chunkIndex);
   rows.sort((a, b) => a.chunkIndex - b.chunkIndex);
 
   if (stop.stopped) {
@@ -444,7 +571,10 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
 
   // ---- 过程量：manifest / stats / audit / relations ----
   const durationSec = Math.round((Date.now() - started) / 1000);
-  const stats = buildStats({ rows: merged, auditEntries, quotaN: ctx.cfg.knowledgePointLength, cacheHits: cacheHits.n, durationSec });
+  // cacheHits 按本轮最终行的 cached 标记统计，与 knowledge.jsonl / 审计表口径必然一致
+  //（旧计数器只反映 tryCache 瞬间，遇 force/关缓存等路径会与落盘行脱节）
+  const thisRunCacheHits = rows.filter((r) => r.cached === true).length;
+  const stats = buildStats({ rows: merged, auditEntries, quotaN: ctx.cfg.knowledgePointLength, cacheHits: thisRunCacheHits, durationSec });
   const relationsRows = merged.flatMap((r) =>
     (r.relations || []).map((rel) => ({
       documentId: r.documentId,
@@ -476,6 +606,9 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
       knowledgePoints: stats.knowledgePoints,
       relations: stats.relations,
       cacheHits: stats.cacheHits,
+      underDelivered: stats.underDelivered,
+      keepAssessed: stats.keepAssessed,
+      byKeepDisposition: stats.byKeepDisposition,
     },
     quota: stats.quota,
     outputs: {

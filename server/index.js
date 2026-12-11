@@ -19,7 +19,7 @@ const fs = require("fs");
 const { execFile } = require("child_process");
 
 const { processDocument } = require("./pipeline");
-const { scanRoot, scanFiles, outputPaths, isChunksJsonl, isChunksMd, chunksStem } = require("./scanner");
+const { scanRoot, scanFiles, outputPaths, isChunksJsonl, isChunksMd, chunksStem, defaultChunksOutDir } = require("./scanner");
 const { computeChunks } = require("./chunker");
 const { loadChunksFile } = require("./review");
 const { loadState, saveState, MODEL_PROVIDERS, recommendedSplitLengths } = require("./state");
@@ -210,13 +210,14 @@ async function handleApi(req, res, pathname, body) {
     const mode = body.mode === "files" ? "files" : "folder";
     let entries;
     if (mode === "files") {
-      const files = String(body.files || "")
-        .split(/\r?\n/)
-        .map((l) => l.trim())
+      // 兼容两种形态：前端传数组（每项一个路径）或换行分隔的字符串
+      //（此前 String(数组) 会变成逗号拼接的一行 → 多文件只出一个拼错路径的任务）
+      const files = (Array.isArray(body.files) ? body.files : String(body.files || "").split(/\r?\n/))
+        .map((l) => String(l || "").trim())
         .filter(Boolean);
       const outputDir = String(body.outputDir || "").trim();
       if (!files.length) return sendJson(res, 400, { error: "请提供至少一个 md / -chunks.jsonl 路径" });
-      // 输出目录可省：md 默认 <所在目录>/<stem>-chunks/；-chunks.jsonl 默认所在文件夹（重划分原地更新）
+      // 输出目录可省：留空 = 每个输入的同级目录（md → 同级 <stem>-chunks/；jsonl → 所在文件夹）
       // 注意：空串不能拼成 ROOT，否则「输出目录留空」会被当成项目根目录
       const absOut = outputDir ? (path.isAbsolute(outputDir) ? outputDir : path.join(ROOT, outputDir)) : "";
       entries = scanFiles(files.map((f) => (path.isAbsolute(f) ? f : path.join(ROOT, f))), absOut);
@@ -261,7 +262,8 @@ async function handleApi(req, res, pathname, body) {
       const mdStem = path.basename(inputPath).replace(/\.md$/i, "");
       const dirStem = /^(.+)-chunks$/.exec(path.basename(outDir || ""));
       stem = dirStem ? dirStem[1] : mdStem;
-      effOut = outDir || path.join(path.dirname(inputPath), mdStem + "-chunks");
+      // 输出目录留空：md-clean 产物（<stem>-cleaned/ 内）→ 产物与 cleaned 同级（教材文件夹）；否则与输入同级
+      effOut = outDir || path.join(defaultChunksOutDir(inputPath), mdStem + "-chunks");
     }
     const paths = outputPaths(effOut, stem);
     // done 判定：仅当现有产物确由本工具（factual）生成时才视为已完成；research 版/旧配置
@@ -551,7 +553,7 @@ async function handleApi(req, res, pathname, body) {
     // 若用户已经指定 .../<stem>-chunks/，则直接使用（产物 stem 取目录名）。
     let stem;
     if (!outDir) {
-      outDir = path.join(path.dirname(inputPath), inputStem + "-chunks");
+      outDir = path.join(defaultChunksOutDir(inputPath), inputStem + "-chunks");
       stem = inputStem;
     } else {
       const dirStem = /^(.+)-chunks$/.exec(path.basename(outDir));
@@ -695,45 +697,34 @@ async function handleApi(req, res, pathname, body) {
     return;
   }
 
-  // 提示词预览（零 LLM）：mode=sample 用代表性示例块展示当前设置下的最终提示词；
-  // mode=document 对真实 <stem>-chunks.jsonl 逐块构造将发送的精确提示词。
-  // 预览与执行共用同一 buildKnowledgePrompt / effectiveKnowledgePrompt，杜绝双实现漂移。
+  // 提示词预览（零 LLM）：直接返回运行时实际使用的统一提示词模板（effectiveKnowledgePrompt
+  // 逐字返回，设置编辑版优先，否则内置默认），外加占位符注入说明与一个注入示例。
+  // 模板与执行共用同一定义，杜绝双实现漂移。
   if (pathname === "/api/knowledge-preview") {
     const t = state.settings.taskConfig.knowledgeExtraction || {};
     const prompt = effectiveKnowledgePrompt(state.settings);
-    const base = {
+    const knowledgePointLength = Math.max(100, Number(t.knowledgePointLength) || 2000);
+    const sampleChars = knowledgePointLength * 2;
+    const sampleQuota = knowledgeQuotaFor(sampleChars, state.settings);
+    return sendJson(res, 200, {
       ok: true,
       promptVersion: KNOWLEDGE_PROMPT_VERSION,
       promptHash: promptHash(prompt),
       overridden: !!String(t.prompt || "").trim(),
-      knowledgePointLength: Math.max(100, Number(t.knowledgePointLength) || 2000),
+      knowledgePointLength,
       model: (() => {
         const m = (state.settings.models || {})[t.modelKey || "primary"] || {};
         return { key: t.modelKey || "primary", modelId: m.modelId || m.modelName || "", endpointConfigured: !!String(m.endpoint || "").trim() };
       })(),
-      prompts: [],
-    };
-    const quotaOf = (text) => knowledgeQuotaFor(String(text || "").trim().length, state.settings);
-    const emit = (chunkIndex, text) => {
-      const quota = quotaOf(text);
-      base.prompts.push({ chunkIndex, quota, charLen: String(text || "").trim().length, prompt: buildKnowledgePrompt({ text: String(text || "").trim(), quota, prompt }) });
-    };
-    if (body.mode === "document") {
-      const chunksPath = String(body.chunksPath || "").trim();
-      if (!chunksPath || !fs.existsSync(chunksPath)) return sendJson(res, 400, { error: "分块文件不存在: " + chunksPath });
-      const rows = loadChunksFile(chunksPath);
-      if (!rows || !rows.length) return sendJson(res, 400, { error: "无法读取分块文件：" + chunksPath });
-      const limit = Math.max(1, Math.min(50, Number(body.limit) || 3));
-      const picked = rows.filter((r) => String(r.content || "").trim() && !r.skipGen).slice(0, limit);
-      for (const r of picked) emit(r.index, r.content);
-      base.totalChunks = rows.length;
-    } else {
-      emit(
-        1,
-        "## 3.2 Air-sea CO2 exchange\n\nThe flux of CO2 across the air-sea interface is proportional to the product of the gas transfer velocity and the partial pressure difference. Field studies report transfer velocities of 10-20 cm/h at wind speeds above 10 m/s, though fitted parameter values vary between experiments. This relationship is known as the piston velocity formulation."
-      );
-    }
-    return sendJson(res, 200, base);
+      // 统一模板原文：执行时逐字使用，仅经 fillTemplate 注入 {{number}}/{{text}}
+      template: prompt,
+      placeholders: [
+        { name: "{{number}}", meaning: `知识点配额（软引导）：round(块字符数 / ${knowledgePointLength})，钳制 [1, 20]；示例：${sampleChars} 字符 → 配额约 ${sampleQuota}` },
+        { name: "{{text}}", meaning: "当前 chunk 正文（原样注入，不截断）" },
+      ],
+      // 注入示例：{{number}} 填示例配额，{{text}} 以占位符示意，帮助确认注入位置
+      example: buildKnowledgePrompt({ text: "«此处注入当前 chunk 正文»", quota: sampleQuota, prompt }),
+    });
   }
 
   // 读取最终知识清单（浏览区展示）：给 chunksPath（推 stem）或 stem+outDir（推保存目录）

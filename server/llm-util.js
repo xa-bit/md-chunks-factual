@@ -91,13 +91,13 @@ function extractLastBalancedJson(text) {
   return undefined;
 }
 
-function extractJsonFromLLMOutput(output) {
+function extractJsonDetailed(output) {
   let text = String(output ?? "");
   if (text.trim().startsWith("<think")) {
     text = extractAnswer(text);
   }
   try {
-    return JSON.parse(text);
+    return { value: JSON.parse(text), repaired: false };
   } catch {
     /* 继续 */
   }
@@ -108,9 +108,11 @@ function extractJsonFromLLMOutput(output) {
     if (match) {
       const jsonString = match[1].trim();
       try {
-        return JSON.parse(jsonString);
+        return { value: JSON.parse(jsonString), repaired: false };
       } catch {
-        return tryJsonRepair(jsonString);
+        // 与原实现一致：围栏块存在时只修围栏内容，修复失败即返回（不落到后面的兜底路径）
+        const repaired = tryJsonRepair(jsonString);
+        return repaired !== undefined ? { value: repaired, repaired: true } : { value: undefined, repaired: false };
       }
     }
   }
@@ -122,16 +124,22 @@ function extractJsonFromLLMOutput(output) {
   if (first !== -1 && last > first) {
     const slice = text.slice(first, last + 1);
     try {
-      return JSON.parse(slice);
+      return { value: JSON.parse(slice), repaired: false };
     } catch {
       const repaired = tryJsonRepair(slice);
-      if (repaired !== undefined) return repaired;
+      if (repaired !== undefined) return { value: repaired, repaired: true };
     }
   }
   // 思维链泄漏兜底：取最后一个括号配对完整的 JSON 值（真正的答案通常在推理文本之后）
   const lastBalanced = extractLastBalancedJson(text);
-  if (lastBalanced !== undefined) return lastBalanced;
-  return tryJsonRepair(text);
+  if (lastBalanced !== undefined) return { value: lastBalanced, repaired: false };
+  const repaired = tryJsonRepair(text);
+  if (repaired !== undefined) return { value: repaired, repaired: true };
+  return { value: undefined, repaired: false };
+}
+
+function extractJsonFromLLMOutput(output) {
+  return extractJsonDetailed(output).value;
 }
 
 function safeParseJSON(output) {
@@ -180,4 +188,4 @@ function unwrap(json) {
   return json;
 }
 
-module.exports = { extractJsonFromLLMOutput, safeParseJSON, extractThinkChain, extractAnswer, unwrap, topLevelJsonSpans, extractLastBalancedJson };
+module.exports = { extractJsonFromLLMOutput, extractJsonDetailed, safeParseJSON, extractThinkChain, extractAnswer, unwrap, topLevelJsonSpans, extractLastBalancedJson };

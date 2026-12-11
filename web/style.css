@@ -190,6 +190,7 @@ button.mini { padding: 2px 10px; font-size: 12px; }
 .kn-badges { margin-top: 4px; display: flex; flex-wrap: wrap; gap: 4px; }
 .kn-badge { font-size: 11px; padding: 1px 8px; border-radius: 9px; background: #efeafb; color: #5b4a9e; border: 1px solid #ded5f2; white-space: nowrap; }
 .kn-badge.hl { background: #e6f3ea; color: #2e7d4f; border-color: #cdE6d6; }
+.kn-badge.bad { background: #fdecec; color: #a24141; border-color: #f0cfcf; }
 .kn-evidence { color: var(--muted); font-size: 12px; font-style: italic; margin-top: 3px; }
 .kn-rels { margin: 8px 0 4px; padding-left: 20px; color: var(--muted); font-size: 12.5px; }
 .kn-rels li { margin: 3px 0; }

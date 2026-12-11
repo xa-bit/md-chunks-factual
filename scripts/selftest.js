@@ -251,6 +251,12 @@ const fileMd = path.join(tmp, "book.md");
 fs.writeFileSync(fileMd, SAMPLE_MD);
 const entries = scanFiles([fileMd]);
 check("文件模式 md：输出 = <所在目录>/<stem>-chunks/", entries[0].outDir === path.join(tmp, "book-chunks") && entries[0].status === "ready");
+  const cleanedDir = path.join(tmp, "stewart-cleaned");
+  fs.mkdirSync(cleanedDir, { recursive: true });
+  const cleanedMd = path.join(cleanedDir, "stewart-processed.md");
+  fs.writeFileSync(cleanedMd, SAMPLE_MD);
+  const entriesCleaned = scanFiles([cleanedMd]);
+  check("文件模式 md（<stem>-cleaned/ 内）：输出与 cleaned 同级（教材文件夹）", entriesCleaned[0].outDir === path.join(tmp, "stewart-processed-chunks"), entriesCleaned[0].outDir);
 const entriesJsonl = scanFiles([path.join(pairDir, "doc-chunks.jsonl")]);
 check("文件模式 jsonl：默认输出 = 所在文件夹", entriesJsonl[0].outDir === pairDir && entriesJsonl[0].status === "ready");
 const entriesBad = scanFiles([path.join(pairDir, "doc-chunks.md")]);
@@ -793,6 +799,46 @@ async function knowledgeTests() {
     check("单块提取：不可解析输出阶段内重试 2 次后失败", failCalls === 2, failCalls);
   }
 
+  console.log("== 知识提取：低产重试（under-delivered）与截断救回 ==");
+  check("低产阈值：max(2, ceil(quota/4))", knowledge.underDeliveryThreshold(1) === 2 && knowledge.underDeliveryThreshold(4) === 2 && knowledge.underDeliveryThreshold(13) === 4 && knowledge.underDeliveryThreshold(20) === 5);
+  // 模拟数学推导块：内容长（配额 7~8）但模型首次只给 1 个总括点（完整 JSON，非截断）
+  const SENT = "The momentum equation balances acceleration against pressure gradient, Coriolis, and friction forces.";
+  let filler = "";
+  while (filler.length < 15000) filler += SENT + "\n\n";
+  const MATH_CHUNK = { ...KN_CHUNK, index: 7, content: KN_CHUNK.content + "\n\n" + filler };
+  MATH_CHUNK.charLen = MATH_CHUNK.content.length;
+  const ONE_POINT = JSON.stringify({
+    chunk_overview: { main_purpose: "equations of motion", scope: "chapter", main_topics: ["derivation"] },
+    knowledge_inventory: [{ id: "K1", proposition: "Ocean fluid mechanics is based on Newtonian mechanics applied to a rotating stratified fluid.", knowledge_type: "principle", scientific_significance: "medium", generalizability: "general", quantitative_status: "not_applicable" }],
+  });
+  const TRUNCATED_ONE_POINT = '{"chunk_overview":{},"knowledge_inventory":[{"id":"K1","proposition":"Salvaged from a truncated output';
+  const mathQuota = knowledge.knowledgeQuotaFor(MATH_CHUNK.content.length, knSettings());
+  check("低产场景：mock 块配额 7~8（阈值 2，1 点必判低产）", mathQuota >= 7 && mathQuota <= 8 && knowledge.underDeliveryThreshold(mathQuota) === 2, mathQuota);
+  let udCalls = 0;
+  const udMock = async (cfg, prompt) => {
+    udCalls++;
+    if (udCalls === 1) return ONE_POINT; // 完整 JSON 但仅 1 点
+    return KN_VALID_INVENTORY; // 重试后给出 2 点清单
+  };
+  const udLogs = [];
+  const udRes = await knowledge.extractKnowledgeForChunk({ chunk: MATH_CHUNK, settings: knSettings({ retries: 0 }), callModel: udMock, log: (m) => udLogs.push(m) });
+  check("低产重试：1 点（完整 JSON）→ 追加细化指令重试，重试后达标", udCalls === 2 && udRes.underDelivered === false && udRes.inventory.points.length === 2, { udCalls, under: udRes.underDelivered });
+  check("低产重试：重试提示词含补充指令（Supplementary Granularity Directive）", udLogs.some((m) => m.includes("交付不足")) && udRes.prompt.includes("Supplementary Granularity Directive"));
+  let svCalls = 0;
+  const svMock = async (cfg, prompt) => {
+    svCalls++;
+    if (svCalls === 1) return TRUNCATED_ONE_POINT; // 截断输出：括号修补救回 1 点
+    return KN_VALID_INVENTORY;
+  };
+  const svRes = await knowledge.extractKnowledgeForChunk({ chunk: MATH_CHUNK, settings: knSettings({ retries: 0 }), callModel: svMock, log: () => {} });
+  check("截断救回：salvage 后点数低于阈值 → 同样触发细化重试", svCalls === 2 && svRes.salvaged === false && svRes.inventory.points.length === 2, { svCalls, salvaged: svRes.salvaged });
+  let stCalls = 0;
+  const stillMock = async () => { stCalls++; return ONE_POINT; };
+  const stRes = await knowledge.extractKnowledgeForChunk({ chunk: MATH_CHUNK, settings: knSettings({ retries: 0 }), callModel: stillMock, log: () => {} });
+  check("低产标记：重试后仍不足 → 接受结果但 underDelivered=true（仅 2 次调用）", stCalls === 2 && stRes.underDelivered === true && stRes.inventory.points.length === 1, { stCalls, under: stRes.underDelivered });
+  const okRes = await knowledge.extractKnowledgeForChunk({ chunk: KN_CHUNK, settings: knSettings({ retries: 0 }), callModel: async () => KN_VALID_INVENTORY, log: () => {} });
+  check("正常路径：点数达标 → 单次调用、无标记（不打扰既有行为）", okRes.underDelivered === false && okRes.salvaged === false);
+
   console.log("== 知识提取：缓存键与文件名 ==");
   const ck1 = kpipe.cacheKeyFor({ contentHash: "h1", promptHash: "p1", modelId: "m1", knowledgePointLength: 2000, temperature: 0.5 });
   const ck2 = kpipe.cacheKeyFor({ contentHash: "h2", promptHash: "p1", modelId: "m1", knowledgePointLength: 2000, temperature: 0.5 });
@@ -825,6 +871,10 @@ async function knowledgeTests() {
     if (String(prompt).includes("tail-words-two")) throw new Error("mock chunk-2 failure");
     // 模拟真实客户端契约：成功响应后按 stage 记录用量（tokens 缺 byStage 时在此暴露）
     recordUsage(opts.tokens, opts.stage, { prompt_tokens: 120, completion_tokens: 60, total_tokens: 180 }, "stop");
+    if (String(prompt).includes("Questionability Assessment")) {
+      // Stage 2 个体评估：只评 K1，K2 漏评 → 验证 conditional 兜底
+      return JSON.stringify({ assessments: [{ node_id: "K1", disposition: "eligible", reason: "self-contained mechanism claim" }] });
+    }
     return KN_VALID_INVENTORY;
   };
   const r1 = await kpipe.runKnowledgeForChunks({ chunks: knChunks, stem: "kn-doc", saveDir: knDir, settings: knS, documentTitle: "Selftest Book of Climate", callModel: e2eMock, preflight: knPreflight, force: true });
@@ -835,11 +885,20 @@ async function knowledgeTests() {
   check("端到端：失败块不中断整篇（标记 failed + 错误信息，不写缓存）", knRows[1].extractionStatus === "failed" && knRows[1].knowledge.length === 0 && /mock chunk-2 failure/.test(knRows[1].extractionError || ""));
   check("端到端：空正文/skipGen 块标记 skipped", knRows[2].extractionStatus === "skipped" && knRows[2].knowledge.length === 0);
   check("端到端：统计（成功 1 / 失败 1 / 跳过 1 / 知识点 2 / 关系 1）", r1.stats.success === 1 && r1.stats.failed === 1 && r1.stats.skipped === 1 && r1.stats.knowledgePoints === 2 && r1.stats.relations === 1);
+  check("Stage 2 个体评估：知识点附着 individualAssessment（漏评兜底 conditional）", r1.rows[0].knowledge[0].individualAssessment?.disposition === "eligible" && r1.rows[0].knowledge[1].individualAssessment?.disposition === "conditional", JSON.stringify(r1.rows[0].knowledge.map((k) => k.individualAssessment)));
+  check("Stage 2 统计：keepAssessed 与分桶", r1.stats.keepAssessed === 2 && r1.stats.byKeepDisposition.eligible === 1 && r1.stats.byKeepDisposition.conditional === 1, r1.stats.byKeepDisposition);
   // 部分块重跑：最终 jsonl 合并写（其他块的既有结果保留，本次块覆盖）
   const partDir = fs.mkdtempSync(path.join(os.tmpdir(), "mdcf-kn-part-"));
   const partS = knSettings();
   let partCalls = 0;
-  const partMock = async (cfg, prompt, opts) => { partCalls++; recordUsage(opts.tokens, opts.stage, { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }, "stop"); return KN_VALID_INVENTORY; };
+  const partMock = async (cfg, prompt, opts) => {
+    partCalls++;
+    recordUsage(opts.tokens, opts.stage, { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }, "stop");
+    if (String(prompt).includes("Questionability Assessment")) {
+      return JSON.stringify({ assessments: [{ node_id: "K1", disposition: "eligible", reason: "r" }] });
+    }
+    return KN_VALID_INVENTORY;
+  };
   await kpipe.runKnowledgeForChunks({ chunks: [knChunks[0]], stem: "kn-part", saveDir: partDir, settings: partS, documentTitle: "T", callModel: partMock, preflight: knPreflight, force: true });
   const after1 = kpipe.loadKnowledgeFile(kpipe.knowledgePaths(partDir, "kn-part").final).length;
   await kpipe.runKnowledgeForChunks({ chunks: [knChunks[1]], stem: "kn-part", saveDir: partDir, settings: partS, documentTitle: "T", callModel: partMock, preflight: knPreflight, force: true });
@@ -854,29 +913,32 @@ async function knowledgeTests() {
   check("relations.jsonl：关系带所属块上下文（scope=within_chunk）", relText.length === 1 && relText[0].documentId === "kn-doc" && relText[0].chunkIndex === 1 && relText[0].scope === "within_chunk" && relText[0].source === "K1");
   const auditMd = fs.readFileSync(path.join(knPaths.partsDir, "extraction-audit.md"), "utf8");
   check("audit：逐块记录配额/状态/token，且不含 API Key", auditMd.includes("| 1 |") && auditMd.includes("failed") && !auditMd.includes("apiKey"));
+  check("audit：skipped 块同样入账（逐块记账完整）+ delivery 列存在", auditMd.includes("| 3 |") && /\| 3 \|[^\n]*\| skipped \|/.test(auditMd) && auditMd.includes("delivery"));
+  check("stats：低产计数（本组 mock 无低产块）", statsFile.underDelivered === 0);
+  check("stats：cacheHits 与最终行 cached 标记口径一致", r1.rows.filter((r) => r.cached === true).length === r1.stats.cacheHits);
 
   console.log("== 知识提取：缓存复用与失效（回归） ==");
   const callsBefore = e2eCalls;
   const r2 = await kpipe.runKnowledgeForChunks({ chunks: knChunks, stem: "kn-doc", saveDir: knDir, settings: knS, documentTitle: "Selftest Book of Climate", callModel: e2eMock, preflight: knPreflight });
-  check("缓存复用：成功块零调用，仅失败块重试（阶段内 2 次）", e2eCalls - callsBefore === 2 && r2.stats.cacheHits === 1, { delta: e2eCalls - callsBefore, hits: r2.stats.cacheHits });
+  check("缓存复用：成功块（含 keep 评估缓存）零调用，仅失败块重试（阶段内 2 次）", e2eCalls - callsBefore === 2 && r2.stats.cacheHits === 1, { delta: e2eCalls - callsBefore, hits: r2.stats.cacheHits });
   const r3 = await kpipe.runKnowledgeForChunks({ chunks: knChunks, stem: "kn-doc", saveDir: knDir, settings: knS, documentTitle: "Selftest Book of Climate", callModel: e2eMock, preflight: knPreflight, force: true });
   check("force：忽略缓存重新提取（全部块调用）", r3.stats.cacheHits === 0);
   const knChunksEdited = knChunks.map((c) => (c.index === 1 ? { ...c, content: c.content + " edited-content-xyz", charLen: c.charLen + 18 } : c));
   const callsBeforeEdit = e2eCalls;
   await kpipe.runKnowledgeForChunks({ chunks: knChunksEdited, stem: "kn-doc", saveDir: knDir, settings: knS, documentTitle: "Selftest Book of Climate", callModel: e2eMock, preflight: knPreflight });
-  // 块1 内容变化 → 重新提取（1 次调用）；块2 失败块每轮重试（阶段内 2 次）
-  check("缓存失效：块内容变化 → 该块重新提取", e2eCalls - callsBeforeEdit === 3, { delta: e2eCalls - callsBeforeEdit });
+  // 块1 内容变化 → Stage 1 重提取（1）+ keep 评估随内容失效重评（1）；块2 失败块重试（2）
+  check("缓存失效：块内容变化 → 该块重新提取（含 keep 评估重评）", e2eCalls - callsBeforeEdit === 4, { delta: e2eCalls - callsBeforeEdit });
   const knSPrompt = knSettings({ prompt: knowledge.KNOWLEDGE_ANALYSIS_PROMPT_EN + "\n<!-- edited -->" });
   const callsBeforePrompt = e2eCalls;
   await kpipe.runKnowledgeForChunks({ chunks: knChunksEdited, stem: "kn-doc", saveDir: knDir, settings: knSPrompt, documentTitle: "Selftest Book of Climate", callModel: e2eMock, preflight: knPreflight });
-  // 提示词变化 → 块1 缓存失配重提取（1）+ 失败块2 重试（2）
-  check("缓存失效：提示词变化 → 重新提取", e2eCalls - callsBeforePrompt === 3, { delta: e2eCalls - callsBeforePrompt });
+  // Stage 1 提示词变化 → 块1 缓存失配重提取（1）；keep 缓存独立层仍命中（0）；失败块2 重试（2）
+  check("缓存失效：Stage 1 提示词变化 → 重新提取（keep 缓存独立不受影响）", e2eCalls - callsBeforePrompt === 3, { delta: e2eCalls - callsBeforePrompt });
   const callsBeforeModel = e2eCalls;
   const knSModel = knSettings();
   knSModel.models.primary.modelId = "another-model";
   await kpipe.runKnowledgeForChunks({ chunks: knChunksEdited, stem: "kn-doc", saveDir: knDir, settings: knSModel, documentTitle: "Selftest Book of Climate", callModel: e2eMock, preflight: knPreflight });
-  // 模型变化 → 块1 缓存失配重提取（1）+ 失败块2 重试（2）
-  check("缓存失效：模型变化 → 重新提取", e2eCalls - callsBeforeModel === 3, { delta: e2eCalls - callsBeforeModel });
+  // 模型变化 → 块1 缓存失配重提取（1）；keep 缓存独立层仍命中（0）；失败块2 重试（2）
+  check("缓存失效：模型变化 → 重新提取（keep 缓存独立不受影响）", e2eCalls - callsBeforeModel === 3, { delta: e2eCalls - callsBeforeModel });
 
   console.log("== 知识提取：从既有 -chunks.jsonl 独立运行（不重跑切分） ==");
   const docDir = path.join(knDir, "kn-doc2-chunks");
@@ -884,9 +946,21 @@ async function knowledgeTests() {
   const docPaths = outputPaths(docDir, "kn-doc2");
   review.writeChunkFiles(docPaths, "kn-doc2", knChunks.filter((c) => c.index !== 3), { inputPath: "x.md" });
   let docCalls = 0;
-  const rDoc = await kpipe.runKnowledgeForDocument({ chunksPath: docPaths.chunks, settings: knSettings(), callModel: async () => { docCalls++; return KN_VALID_INVENTORY; }, preflight: knPreflight });
+  const rDoc = await kpipe.runKnowledgeForDocument({
+    chunksPath: docPaths.chunks,
+    settings: knSettings(),
+    preflight: knPreflight,
+    callModel: async (cfg, prompt, opts) => {
+      docCalls++;
+      recordUsage(opts.tokens, opts.stage, { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }, "stop");
+      if (String(prompt).includes("Questionability Assessment")) {
+        return JSON.stringify({ assessments: [{ node_id: "K1", disposition: "eligible", reason: "r" }] });
+      }
+      return KN_VALID_INVENTORY;
+    },
+  });
   // 两块均提取成功（各 1 次调用）；textbook 取 chunk 行携带的 documentTitle
-  check("独立运行：读取既有分块产物并提取（textbook 取 documentTitle；保存目录 = chunks 目录所在目录）", rDoc.stem === "kn-doc2" && rDoc.rows[0].textbook === "Selftest Book of Climate" && rDoc.paths.final === path.join(knDir, "kn-doc2-knowledge.jsonl") && docCalls === 2 && rDoc.stats.success === 2 && rDoc.stats.failed === 0, { docCalls, failed: rDoc.stats.failed, textbook: rDoc.rows[0].textbook });
+  check("独立运行：读取既有分块产物并提取（textbook 取 documentTitle；保存目录 = chunks 目录所在目录）", rDoc.stem === "kn-doc2" && rDoc.rows[0].textbook === "Selftest Book of Climate" && rDoc.paths.final === path.join(knDir, "kn-doc2-knowledge.jsonl") && docCalls === 4 && rDoc.stats.success === 2 && rDoc.stats.failed === 0, JSON.stringify({ docCalls, failed: rDoc.stats.failed, textbook: rDoc.rows[0].textbook, final: rDoc.paths.final }));
   check("独立运行：切分产物未被改动（-chunks.jsonl 原样）", review.loadChunksFile(docPaths.chunks).length === 2);
 
   console.log("== 知识提取：回归（默认关闭、提取失败不影响分块） ==");

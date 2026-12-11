@@ -53,9 +53,9 @@
         </div>
         <div class="settings-grid">
           <label class="field">
-            <span>输出目录</span>
+            <span>输出目录（留空 = 教材文件夹：md 在 &lt;stem&gt;-cleaned/ 内时与 cleaned 同级，否则与输入同级）</span>
             <div class="field-row">
-              <input type="text" id="output-dir" placeholder="/mnt/d/try" style="width: 360px" />
+              <input type="text" id="output-dir" placeholder="留空 = 与输入同级" style="width: 360px" />
               <button id="output-dir-pick" class="secondary mini" type="button">选择…</button>
             </div>
           </label>
@@ -89,7 +89,7 @@
           </div>
         </label>
         <label class="field">
-          <span>输出目录（产物写入 &lt;该目录&gt;/&lt;stem&gt;-chunks/；留空 = md 同级 &lt;stem&gt;-chunks/）</span>
+          <span>输出目录（产物写入 &lt;该目录&gt;/&lt;stem&gt;-chunks/；留空 = 教材文件夹：cleaned 同级，否则 md 同级）</span>
           <input type="text" id="browse-outdir" placeholder="/mnt/d/try" style="width: 300px" />
         </label>
       </div>
@@ -200,7 +200,7 @@
 
       <h3 class="field-label">知识提取设置与提示词（生成入口：浏览区「生成知识清单（LLM）」按钮；自 chunks-q-factual 迁移的 Stage 1 模板）</h3>
       <div class="download-bar">
-        <button id="kn-prompt-preview-btn" class="secondary" type="button">预览最终提示词（零 LLM）</button>
+        <button id="kn-prompt-preview-btn" class="secondary" type="button">预览提示词模板（零 LLM）</button>
         <button id="kn-prompt-restore-btn" class="secondary" type="button">恢复默认提示词</button>
         <span id="kn-prompt-status" class="summary"></span>
       </div>

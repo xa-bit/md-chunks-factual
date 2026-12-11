@@ -494,12 +494,13 @@ async function doScan(silent) {
   const mode = document.querySelector('input[name="mode"]:checked').value;
   if (mode === "files") {
     const files = fileRows();
-    const out = $("output-dir").value.trim();
-    if (!files.length || !out) {
-      if (!silent) return alert("请填写 md 文件路径与输出目录");
+    if (!files.length) {
+      if (!silent) return alert("请填写 md 文件路径");
       return;
     }
-    const r = await api("/api/scan", { mode: "files", files, outputDir: out });
+    // 输出目录可留空：留空 = 与输入同级（md → 同级 <stem>-chunks/；jsonl → 所在文件夹）
+    const out = $("output-dir").value.trim();
+    const r = await api("/api/scan", { mode: "files", files: files.join("\n"), outputDir: out });
     entries = r.entries;
     $("files-summary").textContent = `共 ${r.total}：待处理 ${r.ready}，已切分 ${r.done}，缺失 ${r.missing}${r.error ? `，无效输入 ${r.error}` : ""}`;
   } else {
@@ -770,6 +771,7 @@ const KN_LABELS = {
   sig: { high: "核心", medium: "支撑", low: "次要" },
   gen: { general: "普适", typical_empirical: "典型实证", study_specific: "个例", incidental: "边角" },
   quan: { qualitative: "定性", quantitative: "定量", formula_based: "公式", parameter_specific: "拟合参数" },
+  keep: { eligible: "值得保留", conditional: "需上下文", exclude: "建议舍弃" },
 };
 
 async function openBrowse({ inputPath, outDir }) {
@@ -1133,6 +1135,12 @@ function showChunk(index) {
           badges.appendChild(chip(KN_LABELS.gen[k.generalizability] || k.generalizability));
           if (k.quantitativeStatus && k.quantitativeStatus !== "not_applicable") badges.appendChild(chip(KN_LABELS.quan[k.quantitativeStatus] || k.quantitativeStatus));
           if (k.independentValue) badges.appendChild(chip("独立价值"));
+          if (k.individualAssessment) {
+            const kb = document.createElement("span");
+            kb.className = "kn-badge" + (k.individualAssessment.disposition === "eligible" ? " hl" : k.individualAssessment.disposition === "exclude" ? " bad" : "");
+            kb.textContent = KN_LABELS.keep[k.individualAssessment.disposition] || k.individualAssessment.disposition;
+            badges.appendChild(kb);
+          }
           const anchors = [...(k.keyEntities || []), ...(k.keyVariables || []), ...(k.keyProcesses || [])].filter(Boolean).slice(0, 8);
           if (anchors.length) {
             const anchorText = anchors.join(" ");
@@ -1145,6 +1153,12 @@ function showChunk(index) {
             const quote = k.sourceEvidence[0].length > 150 ? k.sourceEvidence[0].slice(0, 150) + "…" : k.sourceEvidence[0];
             ev.textContent = `❝ ${quote}${k.sourceEvidence.length > 1 ? `（等 ${k.sourceEvidence.length} 处）` : ""}❞`;
             li.appendChild(ev);
+          }
+          if (k.individualAssessment && k.individualAssessment.reason) {
+            const kr = document.createElement("div");
+            kr.className = "kn-evidence";
+            kr.textContent = "评估理由：" + k.individualAssessment.reason;
+            li.appendChild(kr);
           }
           ol.appendChild(li);
         }
@@ -1237,22 +1251,17 @@ $("browse-kn-btn").addEventListener("click", async () => {
   }
 });
 
-// 提示词预览（零 LLM）：与执行共用同一 buildKnowledgePrompt / effectiveKnowledgePrompt。
-// 已浏览文献时按该文档前 3 块构造精确提示词；否则用内置示例块展示当前设置效果。
+// 提示词预览（零 LLM）：后端返回运行时实际使用的统一提示词模板（与执行逐字一致，
+// 设置编辑版优先，否则内置默认），此处原样展示模板全文 + 占位符注入说明 + 注入示例。
 $("kn-prompt-preview-btn").addEventListener("click", async () => {
   const out = $("kn-prompt-preview");
   const status = $("kn-prompt-status");
   try {
     scheduleSave();
-    const payload = { mode: "sample" };
-    if (browseData && browseData.outDir) {
-      payload.mode = "document";
-      payload.chunksPath = `${browseData.outDir.replace(/\/+$/, "")}/${browseData.stem}-chunks.jsonl`;
-      payload.limit = 3;
-    }
-    const r = await api("/api/knowledge-preview", payload);
+    const r = await api("/api/knowledge-preview", {});
     out.classList.remove("hidden");
-    out.textContent = r.prompts.map((p) => `─── 块 ${p.chunkIndex}（${p.charLen} 字符 → 配额约 ${p.quota} 个知识点）───\n\n${p.prompt}`).join("\n\n\n");
+    const legend = r.placeholders.map((p) => `${p.name} = ${p.meaning}`).join("\n");
+    out.textContent = `─── 实际使用的统一提示词模板（与执行逐字一致）───\n\n${r.template}\n\n─── 占位符注入说明 ───\n${legend}\n\n─── 注入示例（{{number}} 已填示例配额，{{text}} 以占位符示意）───\n\n${r.example}`;
     status.textContent = `✔ 提示词版本 ${r.promptVersion} #${r.promptHash}${r.overridden ? "（使用编辑版）" : "（内置默认）"} · 模型 ${r.model.modelId || "未配置"} · 每 ${r.knowledgePointLength} 字符约 1 知识点`;
   } catch (e) {
     out.classList.remove("hidden");
