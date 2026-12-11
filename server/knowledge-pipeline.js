@@ -203,8 +203,38 @@ function buildStats({ rows, auditEntries, quotaN, cacheHits, durationSec }) {
   };
 }
 
-function buildAuditMarkdown({ stem, modelId, promptVersion, promptHashStr, quotaN, settings, auditEntries, stats, startedAt }) {
+/**
+ * 人读版知识点清单（<保存目录>/<stem>-knowledge.md）：
+ * 只列知识点，按块分组（块号 + 涵盖章节），每条 = id + 类型/显著性/评估结论 + 命题。
+ * 不含关系/概览/审计等过程信息（那些看 -knowledge/ 过程量）。
+ */
+function buildKnowledgePointsMarkdown({ stem, documentTitle, rows }) {
   const lines = [];
+  lines.push(`# Knowledge Points: ${documentTitle || stem}`);
+  lines.push("");
+  let total = 0;
+  let chunksWithPoints = 0;
+  for (const r of [...(rows || [])].sort((a, b) => a.chunkIndex - b.chunkIndex)) {
+    const pts = r.knowledge || [];
+    if (!pts.length) continue;
+    total += pts.length;
+    chunksWithPoints++;
+    const chap = r.sections && r.sections.chapter ? String(r.sections.chapter).split("\n")[0] : "";
+    lines.push(`## ${r.chunkId}${chap ? ` · ${chap}` : ""}（${pts.length} 点）`);
+    lines.push("");
+    for (const p of pts) {
+      const disp = p.individualAssessment && p.individualAssessment.disposition ? ` / ${p.individualAssessment.disposition}` : "";
+      const prop = String(p.proposition || "").replace(/\s+/g, " ").trim();
+      lines.push(`- **${p.id}** [${p.knowledgeType} / ${p.scientificSignificance}${disp}] ${prop}`);
+    }
+    lines.push("");
+  }
+  lines.push(`合计 ${total} 个知识点（${chunksWithPoints} 块）。`);
+  lines.push("");
+  return lines.join("\n");
+}
+
+function buildAuditMarkdown({ stem, modelId, promptVersion, promptHashStr, quotaN, settings, auditEntries, stats, startedAt }) {  const lines = [];
   lines.push(`# Knowledge Extraction Audit: ${stem}`);
   lines.push("");
   lines.push(`- Started: ${startedAt} · duration: ${stats.durationSec}s`);
@@ -295,6 +325,7 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
   const started = Date.now();
   const ctx = resolveExtractionContext(settings);
   const paths = knowledgePaths(saveDir, stem);
+  const pointsMdPath = path.join(saveDir, `${stem}-knowledge.md`); // 人读版知识点清单（只列知识点，按块分组）
   fs.mkdirSync(paths.partsDir, { recursive: true });
 
   // 模型服务预检（自源项目迁移）：服务未启动/不可达时明确拦住，而不是让正式请求逐块失败
@@ -616,6 +647,7 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
     quota: stats.quota,
     outputs: {
       final: path.basename(paths.final),
+      pointsMd: path.basename(pointsMdPath),
       partsDir: path.basename(paths.partsDir),
       relations: "relations.jsonl",
       stats: "extraction-stats.json",
@@ -624,6 +656,7 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
   };
 
   fs.writeFileSync(paths.final, merged.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+  fs.writeFileSync(pointsMdPath, buildKnowledgePointsMarkdown({ stem, documentTitle, rows: merged }), "utf8");
   fs.writeFileSync(path.join(paths.partsDir, "relations.jsonl"), relationsRows.map((r) => JSON.stringify(r)).join("\n") + (relationsRows.length ? "\n" : ""), "utf8");
   fs.writeFileSync(path.join(paths.partsDir, "extraction-stats.json"), JSON.stringify(stats, null, 2), "utf8");
   fs.writeFileSync(path.join(paths.partsDir, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
@@ -697,4 +730,5 @@ module.exports = {
   runKnowledgeForDocument,
   loadKnowledgeFile,
   buildStats,
+  buildKnowledgePointsMarkdown,
 };

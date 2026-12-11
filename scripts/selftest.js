@@ -913,6 +913,8 @@ async function knowledgeTests() {
   check("relations.jsonl：关系带所属块上下文（scope=within_chunk）", relText.length === 1 && relText[0].documentId === "kn-doc" && relText[0].chunkIndex === 1 && relText[0].scope === "within_chunk" && relText[0].source === "K1");
   const auditMd = fs.readFileSync(path.join(knPaths.partsDir, "extraction-audit.md"), "utf8");
   check("audit：逐块记录配额/状态/token，且不含 API Key", auditMd.includes("| 1 |") && auditMd.includes("failed") && !auditMd.includes("apiKey"));
+  const pointsMd = fs.readFileSync(path.join(knDir, "kn-doc-knowledge.md"), "utf8");
+  check("知识点 md：按块分组、只列知识点（id/类型/评估/命题 + 合计）", pointsMd.includes("## chunk-001") && pointsMd.includes("**K1**") && pointsMd.includes("[quantitative_relationship / high / eligible]") && pointsMd.includes("合计 2 个知识点") && !pointsMd.includes("knowledge_relations"));
   check("audit：skipped 块同样入账（逐块记账完整）+ delivery 列存在", auditMd.includes("| 3 |") && /\| 3 \|[^\n]*\| skipped \|/.test(auditMd) && auditMd.includes("delivery"));
   check("stats：低产计数（本组 mock 无低产块）", statsFile.underDelivered === 0);
   check("stats：cacheHits 与最终行 cached 标记口径一致", r1.rows.filter((r) => r.cached === true).length === r1.stats.cacheHits);

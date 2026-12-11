@@ -134,6 +134,7 @@ npm test                              # 离线自测（不联网、不调模型�
   ```text
   <保存目录>/
     <stem>-knowledge.jsonl      最终知识清单（每行一个 chunk：textbook / chunkIndex / sections / knowledge / relations）
+    <stem>-knowledge.md         人读版知识点清单（只列知识点：按块分组，每条 = id + 类型/显著性/评估 + 命题）
     <stem>-knowledge/           过程量子目录
         knowledge-<i>-<hash>-knowledge-v1.json   逐块提取缓存（断点续跑）
         manifest.json          文档身份 / 模型 / 提示词版本 / 计数（不含 API Key）
@@ -168,6 +169,7 @@ npm test                              # 离线自测（不联网、不调模型�
 | `<stem>-refs.json` | 参考文献快照（仅 md 切分入口写；重划分保留原文件） |
 | `<stem>-chunks-meta.json` | 运行元数据：`tool` / `version` / `stem` / `input` / `outDir` / `docProfile` / `logicTree` / `taskConfig` / `documentTitle` / `resources`（摘要） / `structure`（章节） / `enrichment`（调用日志） / `counts` / `files`；重划分另含 `rechunkOf` / `before` |
 | `<stem>-knowledge.jsonl` | 可选知识提取最终产物：每行一个 chunk 的知识清单（`textbook` / `chunkIndex` / `sections` / `knowledge[]` / `relations[]` / `extractionStatus`） |
+| `<stem>-knowledge.md` | 可选知识提取人读版：全部知识点按块分组（块号 + 涵盖章节），每条 = id + 类型/显著性/评估结论 + 命题；不含关系与过程信息 |
 | `<stem>-knowledge/` | 可选知识提取过程量：逐块缓存 / `manifest.json` / `extraction-stats.json` / `extraction-audit.md` / `relations.jsonl` |
 
 `charLen` 只度量**原始块正文**，不含前提、符号定义等补充区；`content` 只含原文，符号定义与引用信息全部在独立字段。
