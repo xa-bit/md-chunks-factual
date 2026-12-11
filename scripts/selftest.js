@@ -940,6 +940,47 @@ async function knowledgeTests() {
   // 模型变化 → 块1 缓存失配重提取（1）；keep 缓存独立层仍命中（0）；失败块2 重试（2）
   check("缓存失效：模型变化 → 重新提取（keep 缓存独立不受影响）", e2eCalls - callsBeforeModel === 3, { delta: e2eCalls - callsBeforeModel });
 
+  console.log("== 知识提取：keep 缓存随清单内容失效（防 node_id 错配污染） ==");
+  // 同一块内容，两次运行产出不同清单（LLM 非确定性，这里用 mock 模拟）：
+  // keepKey 含清单签名 → 第二次运行必须重跑个体评估，且新知识点 K3 也被评到
+  const keepDir = fs.mkdtempSync(path.join(os.tmpdir(), "mdcf-kn-keep-"));
+  const INV_A = KN_VALID_INVENTORY; // K1/K2
+  const INV_B = JSON.stringify({
+    chunk_overview: { main_purpose: "p", scope: "section", main_topics: [] },
+    knowledge_inventory: [
+      { id: "K1", proposition: "Point one revised.", knowledge_type: "fact", scientific_significance: "high", generalizability: "general", quantitative_status: "qualitative" },
+      { id: "K2", proposition: "Point two revised.", knowledge_type: "fact", scientific_significance: "low", generalizability: "general", quantitative_status: "qualitative" },
+      { id: "K3", proposition: "New point three.", knowledge_type: "mechanism", scientific_significance: "medium", generalizability: "typical_empirical", quantitative_status: "qualitative" },
+    ],
+    knowledge_relations: [],
+  });
+  let keepRunCalls = 0;
+  let keepStage2Calls = 0;
+  let keepInv = INV_A;
+  const keepMock = async (cfg, prompt, opts) => {
+    keepRunCalls++;
+    recordUsage(opts.tokens, opts.stage, { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }, "stop");
+    if (String(prompt).includes("Questionability Assessment")) {
+      keepStage2Calls++;
+      // 按当前清单评估全部点（K3 只在第二轮清单里）
+      const ids = JSON.parse(keepInv).knowledge_inventory.map((p) => p.id);
+      return JSON.stringify({ assessments: ids.map((id) => ({ node_id: id, disposition: "eligible", reason: "r" })) });
+    }
+    return keepInv;
+  };
+  const keepS = knSettings();
+  await kpipe.runKnowledgeForChunks({ chunks: [knChunks[0]], stem: "kn-keep", saveDir: keepDir, settings: keepS, documentTitle: "T", callModel: keepMock, preflight: knPreflight, force: true });
+  const callsAfterRun1 = keepRunCalls;
+  const stage2AfterRun1 = keepStage2Calls;
+  keepInv = INV_B; // 第二轮：模型对同内容给出不同清单（温度变化触发 Stage 1 重提取，正是真实非确定性场景）
+  const keepS2 = knSettings();
+  keepS2.models.primary.temperature = 0.7; // Stage 1 缓存键含温度 → 失配重提取；旧 keepKey 不含清单签名 → 会错误复用旧评估
+  const rKeep2 = await kpipe.runKnowledgeForChunks({ chunks: [knChunks[0]], stem: "kn-keep", saveDir: keepDir, settings: keepS2, documentTitle: "T", callModel: keepMock, preflight: knPreflight });
+  const k3 = rKeep2.rows[0].knowledge.find((p) => p.id === "K3");
+  check("keep 缓存：清单变化（温度触发重提取）→ Stage 1 重提取且评估必须重跑", keepRunCalls - callsAfterRun1 === 2 && keepStage2Calls - stage2AfterRun1 === 1, { delta1: keepRunCalls - callsAfterRun1, delta2: keepStage2Calls - stage2AfterRun1 });
+  check("keep 缓存：新清单逐点评到（K3 有评估，无 node_id 错配污染）", !!k3 && k3.individualAssessment?.disposition === "eligible" && rKeep2.rows[0].knowledge.length === 3);
+  fs.rmSync(keepDir, { recursive: true, force: true });
+
   console.log("== 知识提取：从既有 -chunks.jsonl 独立运行（不重跑切分） ==");
   const docDir = path.join(knDir, "kn-doc2-chunks");
   fs.mkdirSync(docDir, { recursive: true });

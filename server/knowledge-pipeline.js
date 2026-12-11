@@ -340,11 +340,14 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
   /**
    * Stage 2 个体可问性评估（keepAssessment 开启时）：对清单中每个知识点判定
    * eligible / conditional / exclude + 理由，附着到知识点（individualAssessment 字段）。
-   * 独立 keep 缓存层（内容+评估提示词版本+jsonMode 变化自动失效）；评估失败不放弃 Stage 1 结果。
+   * 独立 keep 缓存层；评估失败不放弃 Stage 1 结果。
+   * keepKey 含清单签名（id+proposition 哈希）：同内容在不同温度/模型下重提取出的
+   * 清单可能不同（LLM 非确定性），旧评估按 node_id 错配到新清单上是静默数据污染。
    */
   const attachKeep = async (chunk, inventory, cHash, chunkTokens) => {
     if (!ctx.cfg.keepAssessment || !inventory || !Array.isArray(inventory.points) || !inventory.points.length) return null;
-    const keepKey = md5([cHash, INDIVIDUAL_ASSESSMENT_PROMPT_VERSION, ctx.cfg.jsonMode ? 1 : 0].join("|"));
+    const inventorySig = md5(inventory.points.map((p) => `${p.id}:${String(p.proposition || "").slice(0, 120)}`).join("\n"));
+    const keepKey = md5([cHash, INDIVIDUAL_ASSESSMENT_PROMPT_VERSION, ctx.cfg.jsonMode ? 1 : 0, inventorySig].join("|"));
     const keepFile = path.join(paths.partsDir, `keep-${chunk.index}-${String(cHash).slice(0, 8)}-keep-v1.json`);
     let assessments = null;
     try {
