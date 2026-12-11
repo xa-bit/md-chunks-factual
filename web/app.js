@@ -1252,7 +1252,8 @@ $("browse-kn-btn").addEventListener("click", async () => {
 });
 
 // 提示词预览（零 LLM）：后端返回运行时实际使用的统一提示词模板（与执行逐字一致，
-// 设置编辑版优先，否则内置默认），此处原样展示模板全文 + 占位符注入说明 + 注入示例。
+// 设置编辑版优先，否则内置默认）。注入示例不再整份重复模板，只截取两处注入点
+// 的实际上下文（配额句 + 正文注入位），避免满屏两份相同的 9k 字符模板。
 $("kn-prompt-preview-btn").addEventListener("click", async () => {
   const out = $("kn-prompt-preview");
   const status = $("kn-prompt-status");
@@ -1261,7 +1262,12 @@ $("kn-prompt-preview-btn").addEventListener("click", async () => {
     const r = await api("/api/knowledge-preview", {});
     out.classList.remove("hidden");
     const legend = r.placeholders.map((p) => `${p.name} = ${p.meaning}`).join("\n");
-    out.textContent = `─── 实际使用的统一提示词模板（与执行逐字一致）───\n\n${r.template}\n\n─── 占位符注入说明 ───\n${legend}\n\n─── 注入示例（{{number}} 已填示例配额，{{text}} 以占位符示意）───\n\n${r.example}`;
+    const quotaLine = (r.example.match(/[^\n]*approximately \d+\.[^\n]*/) || ["（未找到配额句）"])[0].trim();
+    const textTail = (r.example.match(/## Text to Analyze:\n([\s\S]*)$/) || [null, "（未找到注入位）"])[1].trim().slice(0, 200);
+    out.textContent =
+      `─── 实际使用的统一提示词模板（与执行逐字一致，仅 {{number}}/{{text}} 两处占位）───\n\n${r.template}\n\n` +
+      `─── 占位符注入说明 ───\n${legend}\n\n` +
+      `─── 注入效果（每次调用仅此两处被替换，其余逐字不变）───\n[{{number}} 注入处] …${quotaLine}…\n[{{text}} 注入处] ## Text to Analyze:\n${textTail}`;
     status.textContent = `✔ 提示词版本 ${r.promptVersion} #${r.promptHash}${r.overridden ? "（使用编辑版）" : "（内置默认）"} · 模型 ${r.model.modelId || "未配置"} · 每 ${r.knowledgePointLength} 字符约 1 知识点`;
   } catch (e) {
     out.classList.remove("hidden");
