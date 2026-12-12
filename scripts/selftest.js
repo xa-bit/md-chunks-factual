@@ -839,6 +839,60 @@ async function knowledgeTests() {
   const okRes = await knowledge.extractKnowledgeForChunk({ chunk: KN_CHUNK, settings: knSettings({ retries: 0 }), callModel: async () => KN_VALID_INVENTORY, log: () => {} });
   check("正常路径：点数达标 → 单次调用、无标记（不打扰既有行为）", okRes.underDelivered === false && okRes.salvaged === false);
 
+  console.log("== 知识提取：章节覆盖检查（section coverage）与定向重扫 ==");
+  // 两实义节 + 一书目节：9.1/9.2 体长 ≥500 参与覆盖判定，Further Reading 被标题过滤
+  const COV_BODY_A = "Wind blowing over the sea surface generates ocean waves through the transfer of momentum and energy from the atmosphere to the water. The turbulent shear stress exerted by the wind disturbs the surface, and the resulting pressure fluctuations amplify small undulations into growing waves. Wave energy increases with wind speed, with the duration of the wind, and with the fetch, the distance over which the wind blows. Fully developed seas occur when the wave field reaches a state in which energy input from the wind balances dissipation by wave breaking. Very light winds first produce capillary waves governed by surface tension, and stronger winds then build gravity waves that grow until breaking limits their height.";
+  const COV_BODY_B = "Once generated, surface gravity waves disperse because their phase speed depends on wavelength relative to water depth. In deep water longer waves travel faster than shorter waves, so a storm wave field gradually sorts itself by wavelength as it propagates away from the generation area. This dispersion spreads wave energy across the ocean and produces the regular swell observed on distant shores long after the storm has passed. In shallow water waves of different lengths travel at nearly the same speed set by the water depth, which is why crests align parallel to the beach as they approach the coast.";
+  const COV_TEXT = `## 9.1 Wave Generation by Wind\n\n${COV_BODY_A}\n\n## 9.2 Wave Dispersion\n\n${COV_BODY_B}\n\n## Further Reading\n\nSee the classic texts on surface gravity waves.\n`;
+  const COV_EV_A1 = "Wind blowing over the sea surface generates ocean waves through the transfer of momentum and energy from the atmosphere to the water.";
+  const COV_EV_A2 = "Wave energy increases with wind speed, with the duration of the wind, and with the fetch, the distance over which the wind blows.";
+  const COV_EV_A3 = "Very light winds first produce capillary waves governed by surface tension, and stronger winds then build gravity waves that grow until breaking limits their height.";
+  const COV_EV_B = "In deep water longer waves travel faster than shorter waves, so a storm wave field gradually sorts itself by wavelength as it propagates away from the generation area.";
+  const covPoint = (id, proposition, ev, type) => ({ id, proposition, knowledge_type: type || "mechanism", scientific_significance: "medium", generalizability: "general", quantitative_status: "qualitative", independent_value: true, source_evidence: [ev], key_entities: [], key_variables: [], key_processes: [] });
+  const COV_OVERVIEW = { main_purpose: "Wave generation and dispersion.", scope: "surface gravity waves", main_topics: ["wave generation", "dispersion"] };
+  const COV_CLUSTERED = JSON.stringify({ chunk_overview: COV_OVERVIEW, knowledge_inventory: [covPoint("K1", "Wind stress generates ocean waves.", COV_EV_A1), covPoint("K2", "Wave growth depends on wind speed, duration, and fetch.", COV_EV_A2)] });
+  const COV_FULL = JSON.stringify({ chunk_overview: COV_OVERVIEW, knowledge_inventory: [covPoint("K1", "Wind stress generates ocean waves.", COV_EV_A1), covPoint("K2", "Wave growth depends on wind speed, duration, and fetch.", COV_EV_A2), covPoint("K3", "Deep-water dispersion sorts storm waves by wavelength as they propagate.", COV_EV_B)] });
+  const COV_CHUNK = { ...KN_CHUNK, index: 13, content: COV_TEXT, summary: "waves > 9.1; 9.2", chapterPath: ["9. Wave Basics"], documentTitle: "Selftest Book of Waves" };
+  COV_CHUNK.charLen = COV_TEXT.length;
+  const covSettings = knSettings({ retries: 0, knowledgePointLength: 300 });
+  const covQuota = knowledge.knowledgeQuotaFor(COV_CHUNK.content.length, covSettings);
+  check("覆盖场景：mock 块配额 ≥5（计数阈值放行、密度护栏线 ceil(配额/2) 生效）", covQuota >= 5 && knowledge.underDeliveryThreshold(covQuota) <= 2, covQuota);
+  const covOnlyA = [{ sourceEvidence: [COV_EV_A1] }];
+  const cov1 = knowledge.sectionCoverageOf(COV_TEXT, covOnlyA);
+  check("覆盖检查：仅 9.1 有证据 → 9.2 未覆盖；Further Reading 被标题过滤", cov1.sections.length === 2 && cov1.uncovered.length === 1 && cov1.uncovered[0].title === "9.2 Wave Dispersion", JSON.stringify(cov1.uncovered));
+  check("覆盖检查：两节都有证据 → 无未覆盖节", knowledge.sectionCoverageOf(COV_TEXT, [{ sourceEvidence: [COV_EV_A1] }, { sourceEvidence: [COV_EV_B] }]).uncovered.length === 0);
+  const needOn = knowledge.coverageRescanNeeded({ text: COV_TEXT, points: covOnlyA, quota: 5 });
+  const needDensity = knowledge.coverageRescanNeeded({ text: COV_TEXT, points: [{ sourceEvidence: [COV_EV_A1] }, { sourceEvidence: [COV_EV_A2] }, { sourceEvidence: [COV_EV_A3] }], quota: 5 });
+  check("覆盖重扫判定：缺节+点少触发；密度护栏（点 ≥ ceil(配额/2)）不触发", needOn.needed === true && needDensity.needed === false, { on: needOn.needed, density: needDensity.needed });
+  let covCalls = 0;
+  const covLogs = [];
+  const covMock = async (cfg, prompt) => { covCalls++; if (covCalls === 1) return COV_CLUSTERED; return COV_FULL; };
+  const covRes = await knowledge.extractKnowledgeForChunk({ chunk: COV_CHUNK, settings: covSettings, callModel: covMock, log: (m) => covLogs.push(m) });
+  check("覆盖重扫：计数达标但实义节未覆盖 → 定向重试后补全", covCalls === 2 && covRes.inventory.points.length === 3 && covRes.underDelivered === false && (covRes.uncoveredAfter || []).length === 0, { covCalls, pts: covRes.inventory.points.length });
+  check("覆盖重扫：重试提示词列出未覆盖节标题", covRes.prompt.includes("Supplementary Focus Re-scan Directive") && covRes.prompt.includes("9.2 Wave Dispersion") && covLogs.some((m) => m.includes("章节覆盖缺口")));
+  let covGuardCalls = 0;
+  const covGuardRes = await knowledge.extractKnowledgeForChunk({ chunk: COV_CHUNK, settings: covSettings, callModel: async () => { covGuardCalls++; return COV_FULL; }, log: () => {} });
+  check("覆盖护栏：清单已覆盖全部实义节 → 单次调用不重试", covGuardCalls === 1 && covGuardRes.inventory.points.length === 3);
+  let covStillCalls = 0;
+  const covStillRes = await knowledge.extractKnowledgeForChunk({ chunk: COV_CHUNK, settings: covSettings, callModel: async () => { covStillCalls++; return COV_CLUSTERED; }, log: () => {} });
+  check("覆盖缺口保留：重试后仍缺节 → 接受结果并带 uncoveredAfter 标记", covStillCalls === 2 && covStillRes.inventory.points.length === 2 && (covStillRes.uncoveredAfter || [])[0] === "9.2 Wave Dispersion", { covStillCalls, after: covStillRes.uncoveredAfter });
+  // 管线两级：缺口清单先落缓存（审计表标 缺节）→ 下轮缓存命中前被覆盖检查拦截重提取
+  const { recordUsage: covUsage } = require("../server/llm");
+  const covDir = fs.mkdtempSync(path.join(os.tmpdir(), "mdcf-kn-cov-"));
+  const covS = knSettings({ retries: 0, knowledgePointLength: 300, keepAssessment: false, atomicityAudit: false, cache: true });
+  let runAExtracts = 0;
+  const runAMock = async (cfg, prompt, opts) => { runAExtracts++; covUsage(opts.tokens, opts.stage, { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }, "stop"); return COV_CLUSTERED; };
+  const rA = await kpipe.runKnowledgeForChunks({ chunks: [COV_CHUNK], stem: "kn-cov", saveDir: covDir, settings: covS, documentTitle: "Selftest Book of Waves", callModel: runAMock, preflight: knPreflight, force: true });
+  const covPaths = kpipe.knowledgePaths(covDir, "kn-cov");
+  const auditA = fs.readFileSync(path.join(covPaths.partsDir, "extraction-audit.md"), "utf8");
+  check("管线：缺口清单重试 2 次后接受落缓存，审计表标 缺节", rA.stats.success === 1 && rA.stats.knowledgePoints === 2 && runAExtracts === 2 && auditA.includes("缺节 9.2"), { runAExtracts });
+  let runBExtracts = 0;
+  const runBMock = async (cfg, prompt, opts) => { runBExtracts++; covUsage(opts.tokens, opts.stage, { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }, "stop"); return COV_FULL; };
+  const rB = await kpipe.runKnowledgeForChunks({ chunks: [COV_CHUNK], stem: "kn-cov", saveDir: covDir, settings: covS, documentTitle: "Selftest Book of Waves", callModel: runBMock, preflight: knPreflight });
+  const auditB = fs.readFileSync(path.join(covPaths.partsDir, "extraction-audit.md"), "utf8");
+  check("管线缓存失效：缺口缓存被覆盖检查拦截（不计数命中）→ 重新提取修复缓存", rB.stats.cacheHits === 0 && runBExtracts === 1 && rB.stats.knowledgePoints === 3 && !auditB.includes("缺节"), { runBExtracts, cacheHits: rB.stats.cacheHits });
+  fs.rmSync(covDir, { recursive: true, force: true });
+
   console.log("== 知识提取：Stage 1B 聚焦审计（预警信号 / 校验 / 应用 / 失败保护） ==");
   check("预警信号：长命题/多分句/多句只标记不拆分", (() => {
     const w1 = knowledge.atomicityWarningsOf({ proposition: "x".repeat(800) });

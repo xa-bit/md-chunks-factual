@@ -28,6 +28,7 @@ const {
   ATOMICITY_AUDIT_VERSION,
   knowledgeQuotaFor,
   underDeliveryThreshold,
+  coverageRescanNeeded,
   effectiveKnowledgePrompt,
   promptHash,
   extractKnowledgeForChunk,
@@ -369,6 +370,13 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
     const cacheFile = path.join(paths.partsDir, knowledgeCacheFileName(chunk.index, cHash));
     const payload = loadKnowledgeCache(cacheFile, chunk.index, cacheKey);
     if (!payload) return null;
+    // 覆盖缺口缓存：缓存清单存在未覆盖实义节且点数偏少（与提取时同一判定）→
+    // 视为未命中重新提取（cacheKey 不含覆盖维度，故在此显式拦截，防坏清单长期驻留缓存）
+    const covGap = coverageRescanNeeded({ text: body, points: payload.inventory.points, quota: payload.quota });
+    if (covGap.needed) {
+      log(`  块 ${chunk.index} 缓存清单存在未覆盖章节（${covGap.uncovered.map((s) => s.title).join("；")}），视为未命中重新提取`);
+      return null;
+    }
     cacheHits.n++;
     log(`  块 ${chunk.index} 命中知识缓存（${payload.inventory.points.length} 知识点），跳过提取`);
     return { chunk, contentHash: cHash, quota: payload.quota, inventory: payload.inventory, prompt: payload.prompt || "", cached: true, tokens: null, ms: null };
@@ -646,6 +654,7 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
         atomApplied,
         underDelivered: !!extracted.underDelivered,
         salvaged: !!extracted.salvaged,
+        uncoveredAfter: extracted.uncoveredAfter || [],
       };
     },
     ctx.cfg.concurrency,
@@ -675,7 +684,11 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
       continue;
     }
     const status = "success";
-    const delivery = r.underDelivered ? `under ${r.inventory.points.length}/${underDeliveryThreshold(r.quota)}${r.salvaged ? "（截断救回）" : ""}` : r.salvaged ? `ok（截断救回）` : "ok";
+    const delivery = r.underDelivered
+      ? `under ${r.inventory.points.length}/${underDeliveryThreshold(r.quota)}${r.salvaged ? "（截断救回）" : ""}`
+      : r.uncoveredAfter && r.uncoveredAfter.length
+        ? `ok·缺节 ${r.uncoveredAfter.slice(0, 2).join("；")}${r.uncoveredAfter.length > 2 ? "等" : ""}`
+        : r.salvaged ? `ok（截断救回）` : "ok";
     const atom = r.atomicityError ? "失败" : r.atomTallies ? `${r.atomTallies.keep ?? 0}/${r.atomTallies.split ?? 0}/${r.atomTallies.rewrite ?? 0}/${r.atomTallies.merge ?? 0}/${r.atomTallies.needs_review ?? 0}` : ctx.cfg.atomicityAudit ? "-" : "off";
     if (r.atomApplied) {
       atomStats.audited++;

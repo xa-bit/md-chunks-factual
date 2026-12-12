@@ -221,6 +221,7 @@ Perform these steps internally before generating the inventory (do NOT add this 
 4. Distinguish major scientific focuses from examples, numerical elaborations, derivation details, and instrument specifications.
 5. Produce concise knowledge points representing the major focuses.
 6. Check that the selected points collectively cover the important scientific content without reproducing every detail.
+7. Check section coverage: every major section of the chunk that explains scientific content should be represented by at least one knowledge point. Sections that are purely pedagogical, motivational, bibliographic, or recaps of content already represented may legitimately contribute no point; worked-example and illustration sections may be absorbed by the focus they serve. Coverage identifies genuinely missed focuses — it never justifies creating detail-level or fragmented points.
 
 ### Proposition Writing Requirements
 
@@ -414,7 +415,7 @@ Return valid JSON only, without Markdown fences. Use exactly this structure:
 `;
 
 /** 提示词架构版本：提示词字段语义/结构变化时递增（与内容哈希一起构成缓存与审计标识） */
-const KNOWLEDGE_PROMPT_VERSION = "knowledge-analysis-v4";
+const KNOWLEDGE_PROMPT_VERSION = "knowledge-analysis-v4.1";
 
 // ---------------------------------------------------------------------------
 // 个体可问性评估（Stage 2，忠实迁移自 chunks-q-factual INDIVIDUAL_ASSESSMENT_PROMPT_EN）：
@@ -1029,6 +1030,87 @@ function buildKnowledgePrompt({ text, quota, prompt }) {
   return fillTemplate(tpl, { number: quota, text: String(text || "") });
 }
 
+/** 回顾/书目/习题类节标题（不参与覆盖判定：其内容是复述/引用，强制覆盖会诱发复述点回归） */
+const NON_CONTENT_SECTION_RE =
+  /^(?:further reading|references?|bibliography|important concepts?|key concepts?|summary|conclusions?|review(?: questions)?|problems?|exercises?|appendix\s+[a-z0-9]+)\b/i;
+
+/** 节标题去编号前缀（"12.5 Important Concepts" → "Important Concepts"），供标题过滤 */
+function bareSectionTitle(title) {
+  return String(title || "").replace(/^\s*(?:\d+(?:\.\d+)*[.)]?|[A-Za-z]\.\d*(?:\.\d+)*)\s+/, "").trim();
+}
+
+/**
+ * 章节覆盖检查（确定性，零 LLM）：把块内实义标题节与知识点的 source_evidence
+ * 证据落点对齐，找出没有任何证据落点的节。提取与缓存两条路径共用。
+ *   - 节 = 判定层标题（最浅层不足 2 个时下沉一层；章标题独占整块时下沉到节级），
+ *     跨度到下一个同/更浅层标题（子节内容计入父节覆盖）；
+ *   - 回顾/书目/习题类标题与节体 < minBodyChars 的节不参与（短列表/目录性内容）；
+ *   - 证据定位用与 normalizeInventory 逐字校验相同的空白规范化口径。
+ * @returns {{sections: Array<{title, bodyChars}>, uncovered: Array<{title, bodyChars}>}}
+ */
+function sectionCoverageOf(text, points, { minBodyChars = 500 } = {}) {
+  const out = { sections: [], uncovered: [] };
+  const raw = String(text || "");
+  if (!raw.trim()) return out;
+  const lines = raw.split("\n");
+  const trimmed = lines.map((l) => l.replace(/\s+/g, " ").trim());
+  const starts = []; // 每行在规范化文本中的起始偏移
+  let normLen = 0;
+  for (const t of trimmed) {
+    starts.push(normLen);
+    if (t) normLen += t.length + 1;
+  }
+  const norm = trimmed.filter(Boolean).join(" ");
+  const heads = [];
+  lines.forEach((line, i) => {
+    const m = /^(#{1,6})\s+(.+?)\s*$/.exec(line.trim());
+    if (m) heads.push({ level: m[1].length, title: m[2].trim(), at: starts[i] });
+  });
+  if (!heads.length) return out;
+  // 判定层：最浅层标题只有 1 个（如章标题独占）时逐层下沉，直到该层 ≥2 个
+  const levels = [...new Set(heads.map((h) => h.level))].sort((a, b) => a - b);
+  let layer = heads.filter((h) => h.level === levels[0]);
+  for (let li = 1; li < levels.length && layer.length < 2; li++) {
+    layer = heads.filter((h) => h.level === levels[li]);
+  }
+  if (layer.length < 2) return out; // 无法分节 → 覆盖检查不适用
+  const sections = layer.map((h) => {
+    let end = norm.length;
+    for (const h2 of heads) {
+      if (h2 !== h && h2.level <= h.level && h2.at > h.at) end = Math.min(end, h2.at);
+    }
+    return { title: h.title, start: h.at, end, bodyChars: end - h.at - h.title.length };
+  }).filter((s) => s.bodyChars >= minBodyChars && !NON_CONTENT_SECTION_RE.test(bareSectionTitle(s.title)));
+  const evidenceAt = [];
+  for (const p of Array.isArray(points) ? points : []) {
+    const evs = Array.isArray(p && p.sourceEvidence) ? p.sourceEvidence : Array.isArray(p && p.source_evidence) ? p.source_evidence : [];
+    for (const e of evs) {
+      const q = String(e || "").replace(/\s+/g, " ").trim();
+      if (!q) continue;
+      const at = norm.indexOf(q);
+      if (at >= 0) evidenceAt.push(at);
+    }
+  }
+  out.sections = sections.map((s) => ({ title: s.title, bodyChars: s.bodyChars }));
+  out.uncovered = sections
+    .filter((s) => !evidenceAt.some((at) => at >= s.start && at < s.end))
+    .map((s) => ({ title: s.title, bodyChars: s.bodyChars }));
+  return out;
+}
+
+/**
+ * 覆盖重扫判定（低产计数阈值之外的定向补充）：存在未覆盖实义节 且 点数偏少
+ * （< ceil(配额/2)，密度护栏——点数充足的块不因个别示例/插图节缺失而重扫；
+ * framing 块少量点是正确行为，配额半数护栏避免对其反复触发）。
+ * @returns {{needed: boolean, uncovered: Array, sections: Array}}
+ */
+function coverageRescanNeeded({ text, points, quota }) {
+  const cov = sectionCoverageOf(text, points);
+  const nPoints = (Array.isArray(points) ? points : []).length;
+  const densityOk = nPoints >= Math.ceil(Number(quota) / 2);
+  return { needed: !densityOk && cov.uncovered.length > 0, uncovered: cov.uncovered, sections: cov.sections };
+}
+
 /**
  * 低产阈值：点数 < max(2, ceil(quota/4)) 视为 under-delivered（交付不足）。
  * 经验值：数学推导密集型章节模型倾向给 1 个总括点（如第 7 章配额 13 只给 1 点），
@@ -1043,12 +1125,15 @@ function underDeliveryThreshold(quota) {
  * 缓存键只由生效模板哈希决定；补充指令是同一次提取内部的引导修正）。
  * 针对推导密集内容：明确每个公式/推导步骤/定义/假设都应是独立知识点。
  */
-function buildUnderDeliverySupplement({ quota, got, charLen }) {
+function buildUnderDeliverySupplement({ quota, got, charLen, uncovered = [] }) {
+  const coverageBlock = uncovered.length
+    ? `\n\nThe previous inventory has NO knowledge point grounded in the following sections of the chunk:\n\n${uncovered.map((t) => `- ${t}`).join("\n")}\n\nRe-examine these sections specifically. Add one knowledge point for each that genuinely explains scientific content (a distinct mechanism, definition, model, principle, quantitative relationship, or major finding). Do NOT add points for sections that are purely pedagogical, motivational, bibliographic, or recaps of content already represented; do not add detail-level points merely to mark coverage.`
+    : "";
   return `
 
-## Supplementary Focus Re-scan Directive (under-delivery retry)
+## Supplementary Focus Re-scan Directive (under-delivery / section-coverage retry)
 
-The previous extraction of this ${Number(charLen) || "?"}-character chunk returned only ${Number(got) || 0} knowledge point(s), far below the scale reference of approximately ${Number(quota) || "?"}, which suggests that MAJOR SCIENTIFIC FOCUSES may have been missed.
+The previous extraction of this ${Number(charLen) || "?"}-character chunk returned only ${Number(got) || 0} knowledge point(s), far below the scale reference of approximately ${Number(quota) || "?"}, which suggests that MAJOR SCIENTIFIC FOCUSES may have been missed.${uncovered.length ? " Additionally, whole sections of the chunk are not represented in the inventory." : ""}
 
 Re-extract the FULL inventory, re-scanning the chunk at the focus level:
 
@@ -1058,7 +1143,7 @@ Re-extract the FULL inventory, re-scanning the chunk at the focus level:
 - Do NOT split integrated focuses into detail-level pieces: do not create separate points for individual equations, coefficients, parameter values, numerical examples, instrument specifications, or derivation steps that merely support a broader focus.
 - Do NOT increase the count by re-listing details already covered by an existing focus point.
 - Keep every point self-contained: name the symbols and variables it uses.
-- Still follow the original output format and validation rules exactly.`;
+- Still follow the original output format and validation rules exactly.${coverageBlock}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -1215,18 +1300,26 @@ async function extractKnowledgeForChunk({ chunk, settings, model, callModel = ch
         throw new Error(`Stage 1 输出无法解析为 JSON 对象：${clip(raw, 220)}`);
       }
       const inventory = normalizeInventory(parsed, { log, text: body });
+      const cov = coverageRescanNeeded({ text: body, points: inventory.points, quota });
       const underDelivered = inventory.points.length < threshold;
-      if (underDelivered && attempt < 2) {
-        // 低产（含截断救回后点数不足）：追加细化粒度指令重试一次。
+      if ((underDelivered || cov.needed) && attempt < 2) {
+        // 低产（含截断救回后点数不足）或实义节未覆盖：追加定向重扫指令重试一次。
         // 注意配额仍是软引导——重试是引导修正，不保证达到阈值；attempt 2 接受结果仅标记。
-        const reason = repaired
-          ? `输出被截断且仅救回 ${inventory.points.length} 点（阈值 ${threshold}）`
-          : `仅产出 ${inventory.points.length} 点（阈值 ${threshold}）`;
-        log(`  块 ${chunk.index} 交付不足：${reason}，追加细化指令重试`);
-        lastPrompt = basePrompt + buildUnderDeliverySupplement({ quota, got: inventory.points.length, charLen: body.length });
+        const reason = underDelivered
+          ? repaired
+            ? `输出被截断且仅救回 ${inventory.points.length} 点（阈值 ${threshold}）`
+            : `仅产出 ${inventory.points.length} 点（阈值 ${threshold}）`
+          : `实义节未覆盖：${cov.uncovered.map((s) => s.title).join("；")}`;
+        log(`  块 ${chunk.index} ${underDelivered ? "交付不足" : "章节覆盖缺口"}：${reason}，追加重扫指令重试`);
+        lastPrompt = basePrompt + buildUnderDeliverySupplement({
+          quota,
+          got: inventory.points.length,
+          charLen: body.length,
+          uncovered: cov.uncovered.map((s) => s.title),
+        });
         continue;
       }
-      return { inventory, quota, prompt: lastPrompt, underDelivered, salvaged: !!repaired };
+      return { inventory, quota, prompt: lastPrompt, underDelivered, salvaged: !!repaired, uncoveredAfter: cov.uncovered.map((s) => s.title) };
     } catch (e) {
       if (stop.stopped) throw e;
       lastErr = e;
@@ -1260,6 +1353,8 @@ module.exports = {
   knowledgeQuotaFor,
   underDeliveryThreshold,
   buildUnderDeliverySupplement,
+  sectionCoverageOf,
+  coverageRescanNeeded,
   stageMaxTokens,
   effectiveKnowledgePrompt,
   promptHash,
