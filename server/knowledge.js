@@ -36,6 +36,7 @@ It is a concise scientific focus map for subsequent planning. It is NOT:
 - A detailed reconstruction of the textbook content.
 - A collection of every equation, parameter, numerical result, or experimental detail.
 - A set of atomic statements optimized for individual question generation.
+- A compressed restatement of the source's own sentences and enumerations.
 
 The primary optimization target is scientific focus and appropriate abstraction, not extraction completeness at the sentence or proposition level.
 
@@ -48,6 +49,21 @@ You must distinguish between:
 - Supporting technical details that merely illustrate, derive, or implement a focus.
 
 Do not assume that every extracted knowledge point should become a question.
+
+## Chunk-Type Self-Assessment (perform first)
+
+Classify the dominant nature of the chunk before extraction:
+
+- "exposition": the chunk explains scientific content — mechanisms, processes, relationships, methods, or results. Extract under the focus rules below.
+- "framing": the chunk orients the reader rather than explaining science — motivation ("why study X"), learning goals, textbook organization (what later chapters will cover), or a panoramic survey that mentions many topics without developing any of them (prefaces, chapter openers, "big picture" sections).
+
+For a framing chunk (or framing sections inside a larger chunk):
+
+- Extract ONLY the statements that are themselves scientific claims about the world. Typically this yields only 1–3 knowledge points.
+- Statements about the textbook, its organization, its author, or its readers are NOT knowledge points; record them in chunk_overview only.
+- Do NOT produce one point per section or paragraph; a framing section contributes at most one orienting idea.
+- Chronological or historical exposition (eras of exploration, milestones that established a field, the development of understanding) is NOT framing — it is exposition. Extract its structure-level focuses (what distinguishes the eras, what the sequence progressively established), following the One-Mention refinements; never one point per name, voyage, or date.
+- If the chunk also genuinely explains scientific content, that content is still extracted normally — the framing classification only changes how motivational, goal-setting, and organizational passages are handled.
 
 ## A. Chunk Overview
 
@@ -113,6 +129,25 @@ Do not combine all content from a long section into one generic proposition. A l
 
 For example, an ocean heat-budget section may discuss the conceptual structure of the heat budget, the physical processes controlling air-sea heat exchange, the role of oceanic and atmospheric circulation in meridional heat transport, and the observational and modeling approaches used to estimate heat fluxes. These remain distinguishable knowledge points. However, the individual flux equations, measurement values, and regional examples do not each need to become independent knowledge points.
 
+#### Compress Source Enumerations
+
+When the source lists three or more parallel items (phenomena, applications, examples, or topic names) within one or two sentences, the proposition must state the CATEGORY and the direction of the influence — not carry the full list into the proposition. Retain individual items only when the text itself develops them further.
+
+Example. Source: "The ocean influence the distribution of rainfall, droughts, floods, regional climate, and the development of storms, hurricanes, and typhoons."
+
+Insufficient (restates the source's list): "The ocean influences the distribution of rainfall, droughts, floods, regional climate, and the development of storms, hurricanes, and typhoons."
+
+Better (category retained): "The ocean strongly influences weather and climate through air-sea exchange of heat and water and the transport of heat by ocean currents."
+
+#### One-Mention Suppression
+
+A topic that receives only a passing mention — a name, an event, or a claim stated in passing without mechanism, condition, or development — is NOT a knowledge point, even if that single sentence is a real scientific statement. Record such topics in chunk_overview.main_topics only. A topic becomes a knowledge point when the text actually explains it: states its mechanism, defines it, gives a governing relationship, or develops it across more than one sentence.
+
+Two refinements:
+
+- A short passage that genuinely states a self-contained causal mechanism or a distinctive scientific finding with its consequence (even in only one or two sentences) is NOT a passing mention — extract it.
+- A structured survey (for example, a chronological sequence of eras or milestones, each characterized briefly) is extracted at the STRUCTURE level: one knowledge point stating what distinguishes the eras or what the sequence progressively established — not one point per name, voyage, date, or expedition inside the survey. Those enumerated items are supporting details.
+
 ### Detail-Selection Hierarchy
 
 Before generating knowledge points, classify the chunk's information into three levels.
@@ -157,6 +192,9 @@ Unless a detail is itself the main scientific focus, do NOT create an independen
 - Detailed calibration procedures.
 - Individual regional examples used to illustrate a general process.
 - Numerical outputs that are secondary to the main scientific conclusion.
+- Enumerations of motivating phenomena, applications, or example topics (retain the category, not the list).
+- The textbook's own organization: reading routes, chapter previews, what later chapters will cover.
+- Pedagogical statements: learning goals, what students are expected to be able to do, teaching philosophy.
 
 Do not transfer these details wholesale into the proposition or the scientific anchors. The fact that a detail is scientifically correct does not make it an appropriate independent knowledge point.
 
@@ -187,6 +225,8 @@ Perform these steps internally before generating the inventory (do NOT add this 
 ### Proposition Writing Requirements
 
 Each proposition should be a complete and scientifically accurate statement: focused on one major scientific idea; concise enough to communicate the central point without reproducing its detailed explanation; specific enough to distinguish the focus from a generic topic label; faithful to the source's conditions and qualifications.
+
+Write each proposition the way a lecturer's course outline would record the idea: the core scientific claim at the level the textbook itself treats as the takeaway. The inventory should show what the chunk teaches without the reader re-reading it; it must not become a compressed restatement of the chunk's own sentences. If a proposition largely reuses the source's wording and item lists, it is too close to the text — abstract it.
 
 As a practical guideline, most propositions should be expressible in ONE concise sentence. A second sentence is acceptable when necessary to preserve an essential relationship or qualification. Do not force a fixed word limit.
 
@@ -374,7 +414,7 @@ Return valid JSON only, without Markdown fences. Use exactly this structure:
 `;
 
 /** 提示词架构版本：提示词字段语义/结构变化时递增（与内容哈希一起构成缓存与审计标识） */
-const KNOWLEDGE_PROMPT_VERSION = "knowledge-analysis-v3";
+const KNOWLEDGE_PROMPT_VERSION = "knowledge-analysis-v4";
 
 // ---------------------------------------------------------------------------
 // 个体可问性评估（Stage 2，忠实迁移自 chunks-q-factual INDIVIDUAL_ASSESSMENT_PROMPT_EN）：
@@ -518,7 +558,7 @@ async function assessKnowledgeForChunk({ chunk, inventory, settings, model, call
 }
 
 // ---------------------------------------------------------------------------
-// Stage 1B — Knowledge Focus Audit（知识聚焦审计，双向防过度拆分/过度合并）：
+// Stage 1B — Knowledge Focus Audit（知识聚焦审计，双向防过度拆分/过度合并 + 抽象度防贴源复述）：
 // 介于 Stage 1 提取与 Stage 2 个体评估之间，检查命题边界（可拆分/改写/存疑），
 // 只提出修改并应用 keep/split/rewrite，needs_review 保留人工复核标记；
 // 不整盘重生成、不静默删除知识点、不臆造证据。失败时保留 Stage 1 原结果（管线层处理）。
@@ -526,7 +566,7 @@ async function assessKnowledgeForChunk({ chunk, inventory, settings, model, call
 
 const ATOMICITY_DECISIONS = new Set(["keep", "split", "rewrite", "merge", "needs_review"]);
 
-const ATOMICITY_AUDIT_VERSION = "focus-audit-v1";
+const ATOMICITY_AUDIT_VERSION = "focus-audit-v2";
 
 /**
  * 轻量结构预警信号（§9：只标记、不自动拆分/删除；作为 Stage 1B 的输入提示模型关注）。
@@ -555,6 +595,8 @@ Your job is to check FOCUS-LEVEL QUALITY, in BOTH directions:
 - over-segmentation: supporting details promoted to independent knowledge points, or one focus fragmented into several detail-level points.
 - over-compression: genuinely different major focuses merged into one point, or a proposition so broad that it becomes a topic label.
 
+These directions apply WITHIN the chunk's own nature: framing chunks (motivation, learning goals, textbook organization, panoramic surveys) legitimately yield very few points (1–3). Do not propose changes to make a small inventory look fuller.
+
 You are NOT regenerating the inventory. Review the existing knowledge points and only propose changes when necessary. Do not change scientifically valid propositions merely to increase or decrease the count of knowledge points.
 
 ## Audit Dimensions
@@ -581,11 +623,18 @@ Does the proposition merge genuinely different major focuses (different physical
 
 Does the proposition preserve the source's meaning, conditions, and qualifications? Is it specific enough to identify the focus, without reproducing excessive detail?
 
+### F. Abstraction Level
+
+Is the proposition written as an abstracted scientific claim — the level a lecturer's course outline would record — rather than a compressed restatement of the source? Flag, and propose "rewrite" with an abstracted proposition (with verbatim source_evidence), when a point:
+
+- carries a source enumeration of three or more parallel items wholesale into the proposition, or
+- closely restates the source's own sentences (near-copy compression).
+
 ## Decisions
 
 - "keep": the point appropriately represents one major scientific focus at a suitable abstraction level.
 - "split": the proposition merges genuinely different major focuses; provide "split_propositions", each with its own verbatim "source_evidence".
-- "merge": this point is a supporting detail or a fragment of a focus that is better represented by another point; provide "merge_into" (the surviving point's node_id). The surviving point must receive its own review with decision "keep" or "rewrite"; use "rewrite" with a consolidated proposition and verbatim source_evidence when the survivor's wording must be broadened to absorb the merged content faithfully.
+- "merge": this point is a supporting detail, a passing one-mention topic, or a pedagogical/book-organization statement that is better absorbed by another point; provide "merge_into" (the surviving point's node_id). The surviving point must receive its own review with decision "keep" or "rewrite"; use "rewrite" with a consolidated proposition and verbatim source_evidence when the survivor's wording must be broadened to absorb the merged content faithfully.
 - "rewrite": the focus selection is appropriate but the wording or scientific scope is inaccurate; provide "proposition" and verbatim "source_evidence".
 - "needs_review": insufficient evidence to decide.
 
@@ -599,6 +648,8 @@ Does the proposition preserve the source's meaning, conditions, and qualificatio
 - Do not invent source evidence: every source_evidence item you emit must be an exact quotation from the supplied source text.
 - Do not force a split whose sub-propositions cannot each be supported by distinct verbatim evidence; choose "keep" or "rewrite" instead.
 - Do not force a merge unless the surviving proposition, supported by verbatim evidence, faithfully covers the merged content without distortion.
+- A "rewrite" must stay a statement about the science itself (about the ocean, the climate, the processes), NEVER a statement about the textbook, its author, or its readers ("The text states…", "The author's goal…", "students are expected to…"). Pedagogical meta-content belongs in the overview, not in a knowledge point; if a point's only content is such meta-content, prefer "merge" into the closest surviving point, and use "needs_review" if none applies.
+- Do not rewrite merely to shorten a proposition that is already a faithful, abstracted scientific claim.
 - When a split separates connected focuses, note their scientifically meaningful relationship in "suggested_relations" so it can be recorded in knowledge_relations; a relationship is never a reason to keep focuses merged.
 
 ## Output
@@ -614,7 +665,7 @@ Decision-specific fields:
 - rewrite: add "proposition":"..." and "source_evidence":["Exact supporting quotation."].
 - needs_review: explain what is uncertain in "reason".
 
-For "keep" populate only node_id/decision/reason. Example "issues" tags: detail_promotion, fragmented_focus, multiple_major_focuses, topic_label_too_broad, overgeneralization, unsupported_causation, evidence_covers_only_first_clause. No extra fields.
+For "keep" populate only node_id/decision/reason. Example "issues" tags: detail_promotion, fragmented_focus, multiple_major_focuses, topic_label_too_broad, overgeneralization, unsupported_causation, evidence_covers_only_first_clause, enumeration_restated, near_source_restatement, pedagogical_meta, passing_mention. No extra fields.
 
 ## Structural Warning Signals (advisory only)
 
@@ -1003,6 +1054,7 @@ Re-extract the FULL inventory, re-scanning the chunk at the focus level:
 
 - Re-examine each section and paragraph for MAJOR SCIENTIFIC FOCUSES that were overlooked: distinct physical processes or mechanisms, distinct models or conceptual frameworks, separate observational or analytical methods with their own scientific purpose, and major empirical findings that are themselves the focus of discussion.
 - Add one knowledge point for each genuinely distinct major focus that was missed.
+- If the chunk is framing text (motivation, learning goals, textbook organization, panoramic survey), a small inventory is CORRECT — do not add points to approach the reference.
 - Do NOT split integrated focuses into detail-level pieces: do not create separate points for individual equations, coefficients, parameter values, numerical examples, instrument specifications, or derivation steps that merely support a broader focus.
 - Do NOT increase the count by re-listing details already covered by an existing focus point.
 - Keep every point self-contained: name the symbols and variables it uses.

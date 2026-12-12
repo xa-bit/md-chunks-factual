@@ -437,7 +437,7 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
     if (!ctx.cfg.atomicityAudit || !inventory || !Array.isArray(inventory.points) || !inventory.points.length) return null;
     const inventorySig = md5(inventory.points.map((p) => `${p.id}:${String(p.proposition || "").slice(0, 120)}`).join("\n"));
     const atomKey = md5([cHash, ATOMICITY_AUDIT_VERSION, ctx.cfg.jsonMode ? 1 : 0, inventorySig].join("|"));
-    const atomFile = path.join(paths.partsDir, `atomicity-${chunk.index}-${String(cHash).slice(0, 8)}-focus-v1.json`);
+    const atomFile = path.join(paths.partsDir, `atomicity-${chunk.index}-${String(cHash).slice(0, 8)}-${ATOMICITY_AUDIT_VERSION}.json`);
     let cached = null;
     try {
       const data = JSON.parse(fs.readFileSync(atomFile, "utf8"));
