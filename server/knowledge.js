@@ -86,6 +86,77 @@ Do not merge different scientific phenomena merely because they belong to the sa
 
 Do not split a single coherent mechanism into trivial sentence-level fragments.
 
+### Atomicity and Independent Examinability
+
+#### Default Knowledge Unit
+
+Each knowledge point must express ONE primary scientific claim: one claim, relationship, mechanism, definition, principle, quantitative relationship, model, empirical finding, or limitation.
+
+A knowledge point may contain multiple sentences or clauses if they are necessary to express that single claim completely.
+
+#### Independent Examinability Test
+
+For every candidate knowledge point, apply this test:
+
+1. Identify the distinct scientific claims contained in the proposition.
+2. Determine whether any claim can independently support a meaningful, self-contained scientific question.
+3. Determine whether independently examinable claims have distinct expected answers or scientific objectives.
+4. If two or more claims can be independently examined, split them into separate knowledge points.
+5. If the claims are inseparable components of one scientific mechanism, retain them together.
+
+Do NOT merge claims simply because they:
+
+- Appear in adjacent sentences or in the same paragraph.
+- Belong to the same chapter or scientific topic.
+- Use related scientific terminology.
+- Participate in a broader scientific system.
+
+#### Typical Cases Requiring Separation
+
+Separate knowledge points when the source describes:
+
+- Different physical mechanisms or processes.
+- Independent relationships between different variables.
+- A general scientific principle and a study-specific empirical finding.
+- A scientific mechanism and a separate measurement or application method.
+- A model formulation and separately examinable fitted parameters.
+- A model's theoretical assumptions and an independent empirical performance result.
+- Different models with distinct assumptions or applicability.
+- Different limitations or consequences that have independent scientific meanings.
+
+#### Cases That Must Remain Together
+
+Do NOT split a knowledge point merely because it contains:
+
+- Multiple variables.
+- Multiple sentences.
+- Multiple mathematical terms.
+- Several necessary steps in one causal mechanism.
+- Essential conditions and assumptions.
+- A formula and the variables required to interpret it.
+- Necessary qualifications defining the applicability of the same proposition.
+
+A quantitative relationship normally retains its variables, mathematical form, and necessary assumptions together. A model proposition may retain its defining assumptions and applicability conditions when they jointly characterize that model. A long mathematical derivation may represent one coherent knowledge unit.
+
+#### Relationship Preservation
+
+When two scientific claims are separated, do not lose their relationship: represent scientifically meaningful relationships in "knowledge_relations" (a principle may found a model; a process may influence another; a formulation may describe a relationship; an empirical result may support or constrain an interpretation).
+
+The existence of a relationship between two knowledge points is NOT a reason to merge them into one proposition.
+
+#### Scientific Scope and Evidence Fidelity
+
+Every proposition must preserve the scope and strength of its supporting evidence:
+
+- Do not turn a qualified statement into a universal scientific claim.
+- Preserve essential assumptions, conditions, uncertainty, and applicability.
+- Do not introduce stronger terms such as "always", "only", "governing", or "directly causes" unless supported by the source.
+- Do not replace the source's terminology with a stronger or more specific interpretation.
+- Do not infer additional mechanisms merely to make a proposition more complete.
+- Every "source_evidence" item must support the complete proposition, not just one clause within it.
+
+If different clauses require unrelated evidence and represent independent claims, separate them.
+
 ### Scientific Meaning Preservation
 
 For each knowledge point:
@@ -254,7 +325,7 @@ Return valid JSON only, without Markdown fences. Use exactly this structure:
 `;
 
 /** 提示词架构版本：提示词字段语义/结构变化时递增（与内容哈希一起构成缓存与审计标识） */
-const KNOWLEDGE_PROMPT_VERSION = "knowledge-analysis-v1";
+const KNOWLEDGE_PROMPT_VERSION = "knowledge-analysis-v2";
 
 // ---------------------------------------------------------------------------
 // 个体可问性评估（Stage 2，忠实迁移自 chunks-q-factual INDIVIDUAL_ASSESSMENT_PROMPT_EN）：
@@ -397,6 +468,353 @@ async function assessKnowledgeForChunk({ chunk, inventory, settings, model, call
   throw lastErr;
 }
 
+// ---------------------------------------------------------------------------
+// Stage 1B — Knowledge Atomicity Audit（知识原子性审计）：
+// 介于 Stage 1 提取与 Stage 2 个体评估之间，检查命题边界（可拆分/改写/存疑），
+// 只提出修改并应用 keep/split/rewrite，needs_review 保留人工复核标记；
+// 不整盘重生成、不静默删除知识点、不臆造证据。失败时保留 Stage 1 原结果（管线层处理）。
+// ---------------------------------------------------------------------------
+
+const ATOMICITY_DECISIONS = new Set(["keep", "split", "rewrite", "needs_review"]);
+
+const ATOMICITY_AUDIT_VERSION = "atomicity-audit-v1";
+
+/**
+ * 轻量结构预警信号（§9：只标记、不自动拆分/删除；作为 Stage 1B 的输入提示模型关注）。
+ * 长命题/多分句可能完全科学合理（完整机制、公式、模型），最终判定靠语义审计。
+ */
+function atomicityWarningsOf(point) {
+  const warnings = [];
+  const prop = String(point?.proposition || "");
+  if (prop.length > 700) warnings.push("very_long_proposition");
+  const semicolons = (prop.match(/;/g) || []).length;
+  if (semicolons >= 2) warnings.push("multiple_semicolon_clauses");
+  const sentences = (prop.match(/[.!?]\s+[A-Z]/g) || []).length + 1;
+  if (sentences >= 4) warnings.push("many_sentences");
+  if (/[,;]\s*(however|but|whereas|although|while|in contrast|on the other hand)\b/i.test(prop)) warnings.push("contrastive_clauses");
+  return warnings;
+}
+
+const ATOMICITY_AUDIT_PROMPT_EN = `# Role: Scientific Knowledge Atomicity Audit Expert
+
+## Task
+
+Audit the supplied Scientific Knowledge Inventory extracted from a scientific text chunk. Your job is to check PROPOSITION BOUNDARIES: whether each knowledge point expresses one primary, independently examinable scientific claim.
+
+You are NOT regenerating the inventory. Review the existing knowledge points and only propose changes when necessary. Do not delete knowledge points. Do not change scientifically valid propositions merely to increase the count of knowledge points.
+
+## Audit Dimensions
+
+For each knowledge point, assess:
+
+### A. Atomicity
+
+Does the proposition express one primary scientific claim?
+
+Decisions:
+
+- "keep": one coherent, independently examinable knowledge unit.
+- "split": multiple independently examinable claims have been merged.
+- "rewrite": the knowledge unit is appropriate, but its wording or scientific scope is inaccurate.
+- "needs_review": insufficient evidence to determine the appropriate granularity.
+
+### B. Scientific Coherence
+
+Do all clauses contribute to the same scientific objective? A proposition may contain multiple related variables or mechanisms if they jointly define one scientific relationship.
+
+### C. Source Fidelity
+
+Does the proposition preserve the scientific meaning and scope of the original text? Check for: overgeneralization; unsupported causal relationships; missing qualifications; changed quantitative relationships; stronger claims than the source supports; incorrect interpretation of technical terminology.
+
+### D. Evidence Coverage
+
+Does the evidence support the complete proposition? If a proposition contains multiple claims, each claim must be supported. Do not accept evidence that supports only the first clause of a compound proposition.
+
+### E. Independent Questionability
+
+Could the proposition support one focused, self-contained scientific question? This is a diagnostic dimension, not an automatic exclusion criterion. Do not confuse atomicity with independent scientific value: a supporting point may be unsuitable for an individual question yet essential for group question generation.
+
+## Rules
+
+- Do not split solely because a proposition is long.
+- Do not use a fixed word-count threshold as a scientific decision rule.
+- Do not force every knowledge point to contain only one sentence.
+- Do not automatically split every formula, variable, assumption, or intermediate process.
+- Do not delete low-significance knowledge points.
+- Do not treat independent_value = false as an exclusion condition.
+- If a split cannot be supported by distinct source evidence, do not force the split (choose "keep" or "needs_review" instead).
+- The audit must not invent source evidence: every source_evidence item you emit must be an exact quotation from the supplied source text.
+- When two claims are separated, their scientifically meaningful relationship (foundation, influence, mathematical description, empirical support or constraint) should be noted in "suggested_relations" so it can be recorded in knowledge_relations — a relationship is never a reason to keep claims merged.
+
+## Output
+
+Return valid JSON only:
+
+{"atomicity_reviews":[{"node_id":"K1","decision":"split","reason":"one short sentence","issues":["multiple_primary_objectives"],"split_propositions":[{"proposition":"First independently examinable proposition.","source_evidence":["Exact supporting quotation."]},{"proposition":"Second independently examinable proposition.","source_evidence":["Exact supporting quotation."]}],"suggested_relations":[{"from_index":0,"to_index":1,"relationship":"short description","relation_type":"explanatory","direction":"UNDIRECTED","evidence":["Exact quotation."]}]}]}
+
+Return exactly one review for every knowledge point, using the exact node IDs supplied. For "keep" populate only node_id/decision/reason. For "rewrite" populate proposition and source_evidence (exact quotations) in addition. For "needs_review" explain what is uncertain. "issues" entries use snake_case tags (e.g. multiple_primary_objectives, overgeneralization, unsupported_causation, evidence_covers_only_first_clause, mixed_principle_and_empirical, mixed_model_and_calibration). "suggested_relations" is optional and only for split decisions; from_index/to_index refer to positions within split_propositions. No extra fields.
+
+## Structural Warning Signals (advisory only)
+
+Some points carry pre-computed structural warnings. Treat them as attention hints, not decision rules: a long or multi-clause proposition can be scientifically appropriate when it describes one complete mechanism, formula, or model.
+
+## Source Text
+{{contextText}}
+
+## Knowledge Inventory to Audit
+{{inventory}}`;
+
+/**
+ * 校验并规范化 Stage 1B 审计输出。
+ * 证据逐字校验：split 子命题与 rewrite 的新证据必须能在原文中逐字匹配，否则不应用
+ * （split 子命题证据不足时该子命题被丢弃；存活不足 2 个 → 决策回退 keep 并记录原因）。
+ * @returns {{reviews: Array, tallies: Object, dropped: string[]}}
+ */
+function normalizeAtomicityReviews(parsed, pointIds, { log = () => {}, text = "" } = {}) {
+  if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.atomicity_reviews)) {
+    throw new Error("审计输出缺少 atomicity_reviews 数组");
+  }
+  const ids = new Set(pointIds);
+  const seen = new Set();
+  const sourceText = String(text || "").replace(/\s+/g, " ").trim();
+  const verbatim = (x) => {
+    const q = String(x || "").replace(/\s+/g, " ").trim();
+    if (!q) return null;
+    return !sourceText || sourceText.includes(q) ? q : null;
+  };
+  const reviews = [];
+  const dropped = [];
+  for (const r of parsed.atomicity_reviews) {
+    const nodeId = String((r && (r.node_id || r.nodeId)) || "").trim();
+    if (!ids.has(nodeId) || seen.has(nodeId)) {
+      dropped.push(`审计: 未知/重复 node_id（${nodeId || "空"}）`);
+      continue;
+    }
+    seen.add(nodeId);
+    let decision = String(r.decision || "").trim().toLowerCase();
+    if (!ATOMICITY_DECISIONS.has(decision)) {
+      dropped.push(`${nodeId}: 非法 decision（${decision || "空"}）→ 按 needs_review 兜底`);
+      decision = "needs_review";
+    }
+    const reason = String(r.reason || "").trim().slice(0, 300);
+    const issues = [...new Set((Array.isArray(r.issues) ? r.issues : []).map((x) => String(x || "").trim()).filter(Boolean))].slice(0, 8);
+    const review = { node_id: nodeId, decision, reason, issues };
+
+    if (decision === "split") {
+      const raw = Array.isArray(r.split_propositions) ? r.split_propositions : [];
+      const children = [];
+      for (const c of raw) {
+        const proposition = String((c && c.proposition) || "").trim();
+        if (!proposition) continue;
+        const evidence = (Array.isArray(c && c.source_evidence) ? c.source_evidence : [])
+          .map(verbatim).filter(Boolean);
+        if (!evidence.length) {
+          dropped.push(`${nodeId}: split 子命题证据未逐字匹配原文，丢弃该子命题`);
+          continue;
+        }
+        children.push({ proposition, sourceEvidence: evidence });
+      }
+      if (children.length < 2) {
+        review.decision = "keep";
+        review.reason = reason ? `${reason}（split 证据不足，回退 keep）` : "split 证据不足，回退 keep";
+        review.issues = [...issues, "split_evidence_unsupported"];
+      } else {
+        review.splitPropositions = children;
+        const rels = [];
+        for (const s of Array.isArray(r.suggested_relations) ? r.suggested_relations : []) {
+          const from = Number(s && s.from_index);
+          const to = Number(s && s.to_index);
+          const relationship = String((s && s.relationship) || "").trim();
+          if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to < 0 || from >= children.length || to >= children.length || from === to || !relationship) continue;
+          const evidence = (Array.isArray(s && s.evidence) ? s.evidence : []).map(verbatim).filter(Boolean);
+          const relationType = String((s && s.relation_type) || "other").trim().toLowerCase();
+          const direction = String((s && s.direction) || "UNDIRECTED").trim().toUpperCase();
+          rels.push({
+            from, to, relationship,
+            relationType: ["causal","mechanistic","mathematical_transformation","quantitative","dependency","comparison","sequence","conditional","scale_transition","structural","explanatory","other"].includes(relationType) ? relationType : "other",
+            direction: ["A_TO_B","B_TO_A","BIDIRECTIONAL","UNDIRECTED"].includes(direction) ? direction : "UNDIRECTED",
+            evidence,
+          });
+        }
+        if (rels.length) review.suggestedRelations = rels;
+      }
+    } else if (decision === "rewrite") {
+      const proposition = String((r && r.proposition) || "").trim();
+      if (!proposition) {
+        review.decision = "needs_review";
+        review.reason = reason ? `${reason}（rewrite 缺少 proposition，转 needs_review）` : "rewrite 缺少 proposition，转 needs_review";
+      } else {
+        review.rewriteProposition = proposition;
+        const evidence = (Array.isArray(r.source_evidence) ? r.source_evidence : []).map(verbatim).filter(Boolean);
+        if (Array.isArray(r.source_evidence) && r.source_evidence.length && !evidence.length) {
+          review.issues = [...issues, "rewrite_evidence_unsupported"];
+          dropped.push(`${nodeId}: rewrite 证据未逐字匹配原文，保留原证据`);
+        }
+        if (evidence.length) review.rewriteEvidence = evidence;
+      }
+    }
+    reviews.push(review);
+  }
+  for (const id of pointIds) {
+    if (!seen.has(id)) {
+      reviews.push({ node_id: id, decision: "keep", reason: "模型未返回该点的审计，按 keep 兜底", issues: ["not_audited"] });
+    }
+  }
+  const tallies = { keep: 0, split: 0, rewrite: 0, needs_review: 0 };
+  for (const r of reviews) tallies[r.decision]++;
+  log(`  原子性审计：keep ${tallies.keep} / split ${tallies.split} / rewrite ${tallies.rewrite} / needs_review ${tallies.needs_review}`);
+  return { reviews, tallies, dropped };
+}
+
+/**
+ * 应用审计决策，产出新清单（原清单不被修改）：
+ * - keep / needs_review：知识点原样保留（needs_review 带 atomicityAudit 标记供人工复核）；
+ * - rewrite：替换命题（证据用审计证据或原证据），元数据保留 originalProposition/originalId；
+ * - split：父点替换为多个子点（继承类型/显著性/锚点），子点带 parentId/parentProvenance；
+ * - 全部点重编顺序 ID（K1..Kn），关系按 旧id→首个子点新id 重定向，悬空/重复关系剔除；
+ * - 绝不静默删除：任何点都在新清单中保留或其子点替代。
+ * @returns {{inventory: {overview, points, relations, dropped}, applied: Object}}
+ */
+function applyAtomicityDecisions(inventory, reviews, { log = () => {} } = {}) {
+  const byId = new Map((reviews || []).map((r) => [r.node_id, r]));
+  const points = [];
+  const idMap = new Map(); // 旧 id → 重定向目标（新 id，split 父点 → 首个子点）
+  const relations = [];
+  const applied = { kept: 0, rewritten: 0, splitParents: 0, newChildren: 0, needsReview: 0, notAudited: 0, relationsRemapped: 0, relationsDropped: 0 };
+
+  for (const p of inventory.points) {
+    const r = byId.get(p.id) || { decision: "keep", reason: "审计未返回该点，按 keep 兜底", issues: ["not_audited"] };
+    const meta = { decision: r.decision, reason: r.reason || "", issues: r.issues || [] };
+    if (r.issues && r.issues.includes("not_audited")) applied.notAudited++;
+
+    if (r.decision === "split" && Array.isArray(r.splitPropositions) && r.splitPropositions.length >= 2) {
+      applied.splitParents++;
+      const childIds = [];
+      for (const c of r.splitPropositions) {
+        const child = {
+          ...p,
+          proposition: c.proposition,
+          sourceEvidence: c.sourceEvidence,
+          independentValue: p.independentValue,
+          atomicityAudit: {
+            ...meta,
+            parentId: p.id,
+            parentProposition: p.proposition,
+          },
+        };
+        childIds.push(points.push(child) - 1);
+        applied.newChildren++;
+      }
+      // 父子/子子关系（来自 suggested_relations）：全部用临时索引，统一在重编 ID 后落地
+      for (const s of r.suggestedRelations || []) {
+        relations.push({
+          _srcIdx: childIds[s.from],
+          _tgtIdx: childIds[s.to],
+          relationship: s.relationship,
+          relationType: s.relationType,
+          direction: s.direction,
+          evidence: s.evidence,
+        });
+      }
+      idMap.set(p.id, { idx: childIds[0] });
+    } else {
+      const point = { ...p };
+      if (r.decision === "rewrite") {
+        applied.rewritten++;
+        point.proposition = r.rewriteProposition;
+        if (r.rewriteEvidence && r.rewriteEvidence.length) point.sourceEvidence = r.rewriteEvidence;
+        point.atomicityAudit = { ...meta, originalProposition: p.proposition, originalId: p.id };
+      } else if (r.decision === "needs_review") {
+        applied.needsReview++;
+        point.atomicityAudit = meta;
+      } else {
+        applied.kept++;
+        if (r.issues && r.issues.length) point.atomicityAudit = meta;
+      }
+      idMap.set(p.id, { idx: points.push(point) - 1 });
+    }
+  }
+
+  // 重编顺序 ID + 关系重定向
+  points.forEach((p, i) => { p.id = `K${i + 1}`; });
+  const remapIdx = (oldId) => {
+    const m = idMap.get(oldId);
+    return m ? m.idx : null;
+  };
+  const seenRel = new Set();
+  const outRelations = [];
+  const pushRel = (srcIdx, tgtIdx, rel) => {
+    if (srcIdx === null || tgtIdx === null || srcIdx === tgtIdx) { applied.relationsDropped++; return; }
+    const key = `${srcIdx}|${tgtIdx}|${rel.relationship}`;
+    if (seenRel.has(key)) { applied.relationsDropped++; return; }
+    seenRel.add(key);
+    outRelations.push({ ...rel, source: points[srcIdx].id, target: points[tgtIdx].id });
+  };
+  for (const rel of inventory.relations || []) {
+    const srcIdx = remapIdx(rel.source);
+    const tgtIdx = remapIdx(rel.target);
+    if (srcIdx === null || tgtIdx === null) { applied.relationsDropped++; continue; }
+    applied.relationsRemapped++;
+    pushRel(srcIdx, tgtIdx, rel);
+  }
+  for (const rel of relations) pushRel(rel._srcIdx, rel._tgtIdx, rel);
+
+  log(`  审计应用：rewrite ${applied.rewritten} · split ${applied.splitParents}→${applied.newChildren} 子点 · needs_review ${applied.needsReview} · 关系重定向 ${applied.relationsRemapped}`);
+  return {
+    inventory: { overview: inventory.overview, points, relations: outRelations, dropped: [...(inventory.dropped || [])] },
+    applied,
+  };
+}
+
+/**
+ * 对单个 chunk 的清单执行 Stage 1B 原子性审计（独立调用，重读全文）。
+ * @returns {Promise<{reviews, tallies, prompt}>}
+ */
+async function auditAtomicityForChunk({ chunk, inventory, settings, model, callModel = chatCompletion, tokens, log = () => {}, stop = { stopped: false }, signal, jsonMode = false }) {
+  const cfg = (settings?.taskConfig?.knowledgeExtraction) || {};
+  const body = String(chunk.content || "").trim();
+  if (!body) throw new Error("块正文为空，无法审计");
+  const points = (inventory && inventory.points) || [];
+  if (!points.length) throw new Error("知识清单为空，无需审计");
+  const invJson = points.map((p, i) => ({
+    node_id: p.id,
+    proposition: p.proposition,
+    knowledge_type: p.knowledgeType,
+    scientific_significance: p.scientificSignificance,
+    warnings: atomicityWarningsOf(p),
+    seq: i + 1,
+  }));
+  const prompt = fillTemplate(ATOMICITY_AUDIT_PROMPT_EN, {
+    contextText: body,
+    inventory: JSON.stringify(invJson, null, 1),
+  });
+  const timeoutMs = Math.max(5000, Number(cfg.timeoutMs) || 600000);
+  const retries = Math.max(0, Math.min(3, Number(cfg.retries) ?? 1));
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const out = await callModel(
+        { ...model, maxTokens: stageMaxTokens(model, points.length * 90), jsonMode: jsonMode === true },
+        prompt,
+        { timeoutMs, retries, signal, tokens, stage: `原子性审计(块${chunk.index})` }
+      );
+      const raw = String(out || "");
+      const parsed = extractJsonFromLLMOutput(raw);
+      if (parsed === undefined || parsed === null || typeof parsed !== "object") {
+        throw new Error(`审计输出无法解析为 JSON 对象：${clip(raw, 220)}`);
+      }
+      return { ...normalizeAtomicityReviews(parsed, points.map((p) => p.id), { log, text: body }), prompt };
+    } catch (e) {
+      if (stop.stopped) throw e;
+      lastErr = e;
+      if (attempt < 2) log(`  块 ${chunk.index} 原子性审计失败，阶段内重试：${e.message}`);
+      else log(`  块 ${chunk.index} 原子性审计重试后仍失败：${e.message}`);
+      await sleep(3000);
+    }
+  }
+  throw lastErr;
+}
+
 /** 生效提示词：设置覆盖（settings.taskConfig.knowledgeExtraction.prompt 非空）优先，否则内置默认 */
 function effectiveKnowledgePrompt(settings) {
   const override = String(settings?.taskConfig?.knowledgeExtraction?.prompt || "").trim();
@@ -467,11 +885,11 @@ function buildUnderDeliverySupplement({ quota, got, charLen }) {
 
 The previous extraction of this ${Number(charLen) || "?"}-character chunk returned only ${Number(got) || 0} knowledge point(s), far below the target of approximately ${Number(quota) || "?"}.
 
-Re-extract the FULL inventory, decomposing at a finer granularity:
+Re-extract the FULL inventory, applying the Atomicity and Independent Examinability rules at full rigor:
 
-- EACH distinct formula, equation, or derivation step must be its OWN knowledge point (knowledge_type "quantitative_relationship" or "model", quantitative_status "formula_based" or "quantitative"). Never merge several formulas or derivation steps into one broad "principle" point.
-- EACH definition, assumption, boundary condition, approximation, or stated limitation must be its OWN point.
-- EACH empirical value, observed range, or parameter estimate must be its OWN point.
+- Identify every independently examinable scientific claim in the text (each distinct formula or equation that can stand alone as an examinable claim, each definition, assumption, boundary condition, approximation, empirical value, and stated limitation).
+- Give EACH independently examinable claim its OWN knowledge point.
+- Keep one coherent mechanism, derivation chain, or model description together when its steps are inseparable; do not fragment complete mechanisms into trivial pieces.
 - Keep every point self-contained: name the symbols and variables it uses.
 - Still follow the original output format and validation rules exactly.`;
 }
@@ -658,6 +1076,13 @@ module.exports = {
   KNOWLEDGE_PROMPT_VERSION,
   INDIVIDUAL_ASSESSMENT_PROMPT_EN,
   INDIVIDUAL_ASSESSMENT_PROMPT_VERSION,
+  ATOMICITY_AUDIT_PROMPT_EN,
+  ATOMICITY_AUDIT_VERSION,
+  ATOMICITY_DECISIONS,
+  atomicityWarningsOf,
+  normalizeAtomicityReviews,
+  applyAtomicityDecisions,
+  auditAtomicityForChunk,
   KNOWLEDGE_TYPES,
   SIGNIFICANCE_VALUES,
   GENERALIZABILITY_VALUES,

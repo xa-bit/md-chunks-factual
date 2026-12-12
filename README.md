@@ -128,6 +128,12 @@ npm test                              # 离线自测（不联网、不调模型�
 
 - **独立入口（唯一 UI 按钮）**：浏览区「生成知识清单（LLM）」；处理流程零模型调用，切分产物与流程完全不变。重复保护：全部块已生成且缓存一致时立即跳过提取（0 次模型调用）；部分完成时只补缺失/失败块。
 - **Stage 2 个体可问性评估**（忠实迁移自 chunks-q-factual Step 2）：`keepAssessment` 开启时（默认开），每块在提取后追加一次独立评估调用，为每个知识点判定 `eligible / conditional / exclude` + 理由，写入知识点的 `individualAssessment` 字段并在浏览界面以徽章展示（值得保留 / 需上下文 / 建议舍弃）；失败不放弃 Stage 1 结果，独立 keep 缓存层断点续跑。开启后每块调用次数 ×2。
+- **Stage 1B 原子性审计**（`atomicityAudit`，默认开）：Stage 1 与 Stage 2 之间追加一次逐点审计调用，默认知识单元 = **一个独立可考的科学命题**；模型对每个知识点给出 `keep / split / rewrite / needs_review` 决策与理由——
+  - `split`：子命题必须逐字引用原文证据，证据不足的子命题被丢弃（存活 <2 则回退 `keep`），不强制碎拆；
+  - `rewrite`：替换命题并保留原命题溯源（`atomicityAudit.originalProposition`）；`needs_review` 原样保留并标记，留待人工复核；
+  - 应用决策后全部知识点按块重编 `K1..Kn`，关系自动重定向（父点 → 首子点），审计**绝不静默删点**，失败时原清单完整保留（1B 各层错误独立捕获，不阻塞 Stage 2）；
+  - 审计前先做本地轻量结构预警（超长命题 / 多分分句 / 多句 / 转折对比分句，只标记不驱动拆分，随点写入 `atomicityWarnings`）；
+  - 审计结果按「内容哈希 + 版本 + 清单签名」独立缓存，命中时零调用直接复用；`split` 子点继承父点全部元数据并带溯源字段（`atomicityAudit.parentId / parentProposition`）。
 - **配额软引导**：每 N 字符（`knowledgePointLength`，默认 2000）约 1 个知识点，经 `{{number}}` 注入提示词；只作引导，不是输出上限。
 - **输出布局**（保存目录 = 用户设置的输出目录）：
 
@@ -137,6 +143,7 @@ npm test                              # 离线自测（不联网、不调模型�
     <stem>-knowledge.md         人读版知识点清单（只列知识点：按块分组，每条 = id + 类型/显著性/评估 + 命题）
     <stem>-knowledge/           过程量子目录
         knowledge-<i>-<hash>-knowledge-v1.json   逐块提取缓存（断点续跑）
+        atomicity-<i>-<hash>-atom-v1.json        逐块原子性审计缓存（含决策与计数）
         manifest.json          文档身份 / 模型 / 提示词版本 / 计数（不含 API Key）
         extraction-stats.json  总量 / 按类型·显著性·普适性·定量分桶 / token 用量
         extraction-audit.md    逐块配额、状态、点数、delivery（ok / under N/M 低产标记）、剔除数、错误、token、耗时、缓存 hit/miss（skipped 块也入账）
@@ -147,6 +154,7 @@ npm test                              # 离线自测（不联网、不调模型�
   `textbook`（文献标题）+ `documentId`（stem）+ `chunkIndex`（阿拉伯数字编号）/`chunkId`（`chunk-001`）+
   `sections`（涵盖章节：`chapter`/`chapterPath`/`sectionPath`/`headings`/`part`）+
   `chunkOverview` + `knowledge[]` + `relations[]` + `extractionStatus`（`success`/`failed`/`skipped`）+ `contentHash`。
+  知识点为纯增量字段：`atomicityWarnings`（本地结构预警数组）、`atomicityAudit`（1B 溯源：`decision`/`reason`/`issues`/`parentId`/`parentProposition` 或 `originalProposition`）；既有字段全部保留。
 - **缓存与续跑**：逐块结果按「内容哈希 + 提示词哈希 + 模型 + 配额 + 温度」缓存；任一变化自动失效重提取；
   中断后重跑直接复用已完成块；失败块不写缓存、重跑自动重试，**单块失败不影响其余块与分块产物**。
 - **低产重试（under-delivered retry）**：点数低于 `max(2, ceil(配额/4))` 视为交付不足——
@@ -191,6 +199,7 @@ npm test                              # 离线自测（不联网、不调模型�
 | 语义增强 / 增强调用上限 | 可选 LLM 多义符号消歧；默认关闭（关闭时零模型调用） |
 | 知识提取生成入口 | 浏览区「生成知识清单（LLM）」按钮（唯一 UI 入口；CLI：`run-knowledge.js` / `run-files.js --knowledge`）；清单已最新时自动跳过（0 次模型调用） |
 | 个体可问性评估（Stage 2） | `keepAssessment`（默认开）：每块额外 1 次调用，逐知识点 eligible/conditional/exclude + 理由 → `individualAssessment` 字段；失败不放弃提取结果 |
+| 原子性审计（Stage 1B） | `atomicityAudit`（默认开）：Stage 1 与 2 之间每块额外 1 次调用，keep/split/rewrite/needs_review 逐点决策；split 需逐字证据否则回退 keep；决策后全块重编 ID、关系重定向、绝不删点；结果独立缓存；统计与审计表 `atom (k/s/r/n)` 列同步 |
 | 知识提取配额 / 并发 / 重试 / 超时 / 缓存 | 每 N 字符约 1 知识点（软引导）；并发块数；每块重试次数；单次调用超时；逐块缓存开关 |
 | 仅切分前 N 块 | 调试用（0 = 全部） |
 | 逐文件间隔 | 批量处理时两篇之间的等待秒数 |

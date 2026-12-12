@@ -69,6 +69,7 @@ const DEFAULT_SETTINGS = {
       cache: true, // 按 内容+提示词+模型+配额 缓存逐块结果（<stem>-knowledge/ 过程量目录）
       jsonMode: false, // true = 请求端点启用 JSON 输出模式（response_format: json_object；大块格式崩坏时打开，端点需支持）
       keepAssessment: true, // Stage 2 个体可问性评估（eligible/conditional/exclude + 理由；每块额外 1 次调用，忠实迁移自 chunks-q-factual Step 2）
+      atomicityAudit: true, // Stage 1B 知识原子性审计（keep/split/rewrite/needs_review；每块在提取后、评估前额外 1 次调用）
       prompt: "", // 提示词覆盖；空 = 内置 KNOWLEDGE_ANALYSIS_PROMPT_EN（恢复默认即清空此项）
     },
   },

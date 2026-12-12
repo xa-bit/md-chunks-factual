@@ -25,11 +25,15 @@ const { preflightModel, newTokenStats } = require("./llm");
 const {
   KNOWLEDGE_PROMPT_VERSION,
   INDIVIDUAL_ASSESSMENT_PROMPT_VERSION,
+  ATOMICITY_AUDIT_VERSION,
   knowledgeQuotaFor,
   underDeliveryThreshold,
   effectiveKnowledgePrompt,
   promptHash,
   extractKnowledgeForChunk,
+  auditAtomicityForChunk,
+  applyAtomicityDecisions,
+  atomicityWarningsOf,
   assessKnowledgeForChunk,
 } = require("./knowledge");
 
@@ -243,7 +247,7 @@ function buildAuditMarkdown({ stem, modelId, promptVersion, promptHashStr, quota
   lines.push(`- Chunks: ${stats.totalChunks} · success ${stats.success} · failed ${stats.failed} · skipped ${stats.skipped} · cache hits ${stats.cacheHits}`);
   lines.push(`- Knowledge points: ${stats.knowledgePoints} · relations: ${stats.relations} · tokens: ${stats.tokens.totalTokens}（prompt ${stats.tokens.promptTokens} / completion ${stats.tokens.completionTokens}）`);
   lines.push("");
-  lines.push(`| chunk | at | chars | quota | status | points | delivery | relations | dropped | keep (e/c/x) | tokens (p/c) | ms | cache | error |`);
+  lines.push(`| chunk | at | chars | quota | status | points | delivery | atom (k/s/r/n) | relations | dropped | keep (e/c/x) | tokens (p/c) | ms | cache | error |`);
   lines.push("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
   for (const a of auditEntries) {
     const cells = [
@@ -254,6 +258,7 @@ function buildAuditMarkdown({ stem, modelId, promptVersion, promptHashStr, quota
       a.status,
       a.points ?? "-",
       a.delivery ?? "-",
+      a.atom ?? "-",
       a.relations ?? "-",
       a.dropped ?? "-",
       a.keep ?? "-",
@@ -294,6 +299,7 @@ function resolveExtractionContext(settings) {
       concurrency: Math.max(1, Math.min(8, Number(cfg.concurrency) || 1)),
       cache: cfg.cache !== false,
       keepAssessment: cfg.keepAssessment !== false, // Stage 2 个体可问性评估（eligible/conditional/exclude）
+      atomicityAudit: cfg.atomicityAudit !== false, // Stage 1B 知识原子性审计（keep/split/rewrite/needs_review）
       jsonMode: cfg.jsonMode === true,
       promptOverride: cfg.prompt || "",
     },
@@ -419,6 +425,64 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
     return { ms };
   };
 
+  /**
+   * Stage 1B 原子性审计（atomicityAudit 开启时）：审查命题边界并应用 keep/split/rewrite，
+   * needs_review 保留复核标记；split 子点与 rewrite 新证据经逐字校验后才应用。
+   * 独立缓存层（内容 + 审计版本 + jsonMode + 清单签名，任一变化自动失效），
+   * 缓存存 reviews + applied，命中时按缓存 reviews 重新应用（应用是确定性的）。
+   * 失败抛错由调用方捕获：保留 Stage 1 原清单，仅记录 atomicityError（不静默丢弃）。
+   * @returns {Promise<{inventory: Object, applied: Object, ms: number|null}>} 应用后的新清单
+   */
+  const attachAtomicity = async (chunk, inventory, cHash, chunkTokens) => {
+    if (!ctx.cfg.atomicityAudit || !inventory || !Array.isArray(inventory.points) || !inventory.points.length) return null;
+    const inventorySig = md5(inventory.points.map((p) => `${p.id}:${String(p.proposition || "").slice(0, 120)}`).join("\n"));
+    const atomKey = md5([cHash, ATOMICITY_AUDIT_VERSION, ctx.cfg.jsonMode ? 1 : 0, inventorySig].join("|"));
+    const atomFile = path.join(paths.partsDir, `atomicity-${chunk.index}-${String(cHash).slice(0, 8)}-atom-v1.json`);
+    let cached = null;
+    try {
+      const data = JSON.parse(fs.readFileSync(atomFile, "utf8"));
+      if (data && data.chunkIndex === chunk.index && data.atomKey === atomKey && Array.isArray(data.reviews) && data.applied) cached = data;
+    } catch {
+      /* 无审计缓存 */
+    }
+    let reviews = cached ? cached.reviews : null;
+    let applied = cached ? cached.applied : null;
+    let ms = null;
+    if (!reviews) {
+      const atomStarted = Date.now();
+      const res = await auditAtomicityForChunk({
+        chunk,
+        inventory,
+        settings,
+        model: ctx.model,
+        callModel,
+        tokens: chunkTokens,
+        log,
+        stop,
+        signal,
+        jsonMode: ctx.cfg.jsonMode === true,
+      });
+      reviews = res.reviews;
+      applied = res.tallies;
+      ms = Date.now() - atomStarted;
+      atomCalls.n++;
+      try {
+        fs.writeFileSync(atomFile, JSON.stringify({ chunkIndex: chunk.index, atomKey, contentHash: cHash, promptVersion: ATOMICITY_AUDIT_VERSION, savedAt: nowIso(), reviews, applied: res.tallies }, null, 0), "utf8");
+      } catch {
+        /* 审计缓存写失败不影响主流程 */
+      }
+      log(`  块 ${chunk.index} 原子性审计完成（keep ${res.tallies.keep} / split ${res.tallies.split} / rewrite ${res.tallies.rewrite} / needs_review ${res.tallies.needs_review}）`);
+    }
+    const appliedResult = applyAtomicityDecisions(inventory, reviews, { log });
+    const newInventory = appliedResult.inventory;
+    // 结构预警信号附着到每个点（只标记，不驱动拆分）
+    for (const p of newInventory.points) {
+      const w = atomicityWarningsOf(p);
+      if (w.length) p.atomicityWarnings = w;
+    }
+    return { inventory: newInventory, applied: { tallies: applied, ...appliedResult.applied }, ms };
+  };
+
   // 重复处理保护：先整遍查缓存——全部块都已生成过（清单已是最新）时跳过 Stage 1，0 次提取调用
   const results = [];
   const pendingChunks = [];
@@ -428,14 +492,26 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
     else pendingChunks.push(chunk);
   }
 
-  // Stage 2 个体评估：对已命中的缓存结果同样补评估（独立 keep 缓存层；评估失败不影响提取结果）
+  // Stage 1B 审计 / Stage 2 个体评估：对已命中的缓存结果同样补齐（各自独立缓存层；失败不影响提取结果）
   const keepCalls = { n: 0 };
-  if (ctx.cfg.keepAssessment && results.length) {
+  const atomCalls = { n: 0 }; // 实际发生审计调用的块数（缓存命中不增加）
+  if ((ctx.cfg.keepAssessment || ctx.cfg.atomicityAudit) && results.length) {
     await processInParallel(
       results,
       async (r) => {
         if (stop.stopped) return r;
         const tokens = newTokenStats();
+        try {
+          const atomRes = await attachAtomicity(r.chunk, r.inventory, r.contentHash, tokens);
+          if (atomRes) {
+            r.inventory = atomRes.inventory;
+            r.atomTallies = atomRes.applied.tallies;
+            r.atomApplied = atomRes.applied;
+          }
+        } catch (e) {
+          r.atomicityError = e.message; // 审计失败：保留 Stage 1 原清单
+          log(`  块 ${r.chunk.index} 原子性审计失败（保留原清单）：${e.message}`);
+        }
         try {
           const keepRes = await attachKeep(r.chunk, r.inventory, r.contentHash, tokens);
           if (keepRes) keepCalls.n++;
@@ -453,7 +529,9 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
   if (todo.length > 0 && pendingChunks.length === 0) {
     log(
       `知识清单已是最新（全部 ${todo.length} 块命中 Stage 1 缓存）` +
-        (ctx.cfg.keepAssessment ? `：个体评估 ${keepCalls.n ? `补评 ${keepCalls.n} 块` : "全部命中缓存，0 次调用"}` : "：跳过提取，0 次模型调用")
+        (ctx.cfg.keepAssessment || ctx.cfg.atomicityAudit
+          ? `：${ctx.cfg.atomicityAudit ? "原子性审计 " + (atomCalls.n ? `补审 ${atomCalls.n} 块` : "全部命中缓存") + " · " : ""}个体评估 ${keepCalls.n ? `补评 ${keepCalls.n} 块` : "全部命中缓存，0 次调用"}`
+          : "：跳过提取，0 次模型调用")
     );
   }
 
@@ -462,17 +540,31 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
     async (chunk) => {
       if (stop.stopped) return { chunk, error: new Error("已停止"), stopped: true };
       const hit = tryCache(chunk);
-      const chunkTokens = newTokenStats(); // 逐块用量统计（Stage 1 + Stage 2 个体评估共用；供审计汇总）
+      const chunkTokens = newTokenStats(); // 逐块用量统计（Stage 1 + 1B 审计 + Stage 2 评估共用；供审计汇总）
       const chunkStarted = Date.now();
       if (hit) {
         let keepError = null;
+        let atomicityError = null;
+        let atomTallies = null;
+        let atomApplied = null;
+        try {
+          const atomRes = await attachAtomicity(chunk, hit.inventory, hit.contentHash, chunkTokens);
+          if (atomRes) {
+            hit.inventory = atomRes.inventory;
+            atomTallies = atomRes.applied.tallies;
+            atomApplied = atomRes.applied;
+          }
+        } catch (e) {
+          atomicityError = e.message; // 审计失败：保留 Stage 1 原清单
+          log(`  块 ${chunk.index} 原子性审计失败（保留原清单）：${e.message}`);
+        }
         try {
           await attachKeep(chunk, hit.inventory, hit.contentHash, chunkTokens);
         } catch (e) {
           keepError = e.message; // 评估失败不放弃已缓存的 Stage 1 结果
           log(`  块 ${chunk.index} 个体评估失败（不影响知识清单）：${e.message}`);
         }
-        return { ...hit, tokens: chunkTokens.calls ? chunkTokens : null, ms: null, keepError };
+        return { ...hit, tokens: chunkTokens.calls ? chunkTokens : null, ms: null, keepError, atomicityError, atomTallies, atomApplied };
       }
       const body = String(chunk.content || "").trim();
       const cHash = contentHashOf(body);
@@ -496,16 +588,35 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
         if (stop.stopped) return { chunk, error: e, stopped: true };
         return { chunk, error: e };
       }
+      // Stage 1B 原子性审计（atomicityAudit 开启时）：审计失败保留 Stage 1 原清单，仅记录错误。
+      // 注意：Stage 1 缓存必须存【审计前】的原清单——审计缓存键含清单签名，
+      // 只有两侧都用审计前清单，签名才一致，审计缓存才能跨运行复用。
+      const rawInventory = extracted.inventory;
+      let finalInventory = rawInventory;
+      let atomicityError = null;
+      let atomTallies = null;
+      let atomApplied = null;
+      try {
+        const atomRes = await attachAtomicity(chunk, rawInventory, cHash, chunkTokens);
+        if (atomRes) {
+          finalInventory = atomRes.inventory;
+          atomTallies = atomRes.applied.tallies;
+          atomApplied = atomRes.applied;
+        }
+      } catch (e) {
+        atomicityError = e.message;
+        log(`  块 ${chunk.index} 原子性审计失败（保留原清单）：${e.message}`);
+      }
       // Stage 2 个体评估（keepAssessment 开启时）：评估失败不影响已完成的提取结果
       let keepError = null;
       try {
-        await attachKeep(chunk, extracted.inventory, cHash, chunkTokens);
+        await attachKeep(chunk, finalInventory, cHash, chunkTokens);
       } catch (e) {
         keepError = e.message;
         log(`  块 ${chunk.index} 个体评估失败（不影响知识清单）：${e.message}`);
       }
       const ms = Date.now() - chunkStarted;
-      // 该块成功即刻落盘缓存（断点续跑：中断后重跑直接命中；缓存含个体评估结果）
+      // 该块成功即刻落盘缓存（断点续跑：中断后重跑直接命中；缓存含审计前原清单）
       if (ctx.cfg.cache) {
         writeKnowledgeCache(cacheFile, {
           chunkIndex: chunk.index,
@@ -516,7 +627,7 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
           modelId: ctx.modelId,
           quota: extracted.quota,
           savedAt: nowIso(),
-          inventory: extracted.inventory,
+          inventory: rawInventory,
           prompt: extracted.prompt,
         });
       }
@@ -524,12 +635,15 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
         chunk,
         contentHash: cHash,
         quota: extracted.quota,
-        inventory: extracted.inventory,
+        inventory: finalInventory,
         prompt: extracted.prompt,
         cached: false,
         tokens: chunkTokens,
         ms,
         keepError,
+        atomicityError,
+        atomTallies,
+        atomApplied,
         underDelivered: !!extracted.underDelivered,
         salvaged: !!extracted.salvaged,
       };
@@ -541,10 +655,11 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
   results.push(...moreResults);
 
   // 组装最终行（skipped + success + failed），失败的块标记后继续
+  const atomStats = { audited: 0, splits: 0, newChildren: 0, rewrites: 0, needsReview: 0, notAudited: 0, failed: 0 }; // Stage 1B 汇总
   const rows = [...preRows.values()];
   // skipped 块（空正文/skipGen）同样进审计表，保证逐块记账口径完整
   for (const [idx, row] of preRows) {
-    auditEntries.push({ chunkIndex: idx, charLen: row.charLen ?? 0, quota: null, status: "skipped", error: "", tokens: null, ms: null, cached: false, dropped: null, points: null, relations: null, keep: null, delivery: "-", at: nowIso() });
+    auditEntries.push({ chunkIndex: idx, charLen: row.charLen ?? 0, quota: null, status: "skipped", error: "", tokens: null, ms: null, cached: false, dropped: null, points: null, relations: null, keep: null, atom: "-", delivery: "-", at: nowIso() });
   }
   for (let i = 0; i < results.length; i++) {
     const r = results[i];
@@ -555,12 +670,22 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
     if (r instanceof Error || r.error) {
       const err = r.error || r;
       log(`  块 ${chunk.index} 提取失败：${err.message}`);
-      auditEntries.push({ chunkIndex: chunk.index, charLen: String(chunk.content || "").length, quota: null, status: "failed", error: err.message, tokens: null, ms: null, cached: false, dropped: null, points: null, relations: null, keep: r.keepError ? "failed" : null, delivery: "-", at: nowIso() });
+      auditEntries.push({ chunkIndex: chunk.index, charLen: String(chunk.content || "").length, quota: null, status: "failed", error: err.message, tokens: null, ms: null, cached: false, dropped: null, points: null, relations: null, keep: r.keepError ? "failed" : null, atom: "-", delivery: "-", at: nowIso() });
       rows.push(buildKnowledgeRow({ chunk, stem, documentTitle, quota: null, status: "failed", error: err.message, contentHash: contentHashOf(String(chunk.content || "").trim()) }));
       continue;
     }
     const status = "success";
     const delivery = r.underDelivered ? `under ${r.inventory.points.length}/${underDeliveryThreshold(r.quota)}${r.salvaged ? "（截断救回）" : ""}` : r.salvaged ? `ok（截断救回）` : "ok";
+    const atom = r.atomicityError ? "失败" : r.atomTallies ? `${r.atomTallies.keep ?? 0}/${r.atomTallies.split ?? 0}/${r.atomTallies.rewrite ?? 0}/${r.atomTallies.needs_review ?? 0}` : ctx.cfg.atomicityAudit ? "-" : "off";
+    if (r.atomApplied) {
+      atomStats.audited++;
+      atomStats.splits += r.atomApplied.splitParents || 0;
+      atomStats.newChildren += r.atomApplied.newChildren || 0;
+      atomStats.rewrites += r.atomApplied.rewritten || 0;
+      atomStats.needsReview += r.atomApplied.needsReview || 0;
+      atomStats.notAudited += r.atomApplied.notAudited || 0;
+    }
+    if (r.atomicityError) atomStats.failed++;
     const keepTally = { eligible: 0, conditional: 0, exclude: 0 };
     let keepAssessed = 0;
     for (const p of r.inventory.points) {
@@ -578,11 +703,12 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
       relations: r.inventory.relations.length,
       dropped: r.inventory.dropped.length,
       keep: ctx.cfg.keepAssessment ? `${keepTally.eligible}/${keepTally.conditional}/${keepTally.exclude}${keepAssessed < r.inventory.points.length ? `（${r.keepError ? "评估失败" : "未评满"}）` : ""}` : "off",
+      atom,
       tokens: r.tokens,
       ms: r.ms,
       cached: r.cached,
       delivery,
-      error: r.keepError ? `个体评估失败：${r.keepError}` : "",
+      error: [r.atomicityError ? `原子性审计失败：${r.atomicityError}` : "", r.keepError ? `个体评估失败：${r.keepError}` : ""].filter(Boolean).join("；"),
       at: nowIso(),
     });
     rows.push(buildKnowledgeRow({ chunk, stem, documentTitle, quota: r.quota, result: { inventory: r.inventory }, status, cached: r.cached, contentHash: r.contentHash }));
@@ -609,6 +735,7 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
   //（旧计数器只反映 tryCache 瞬间，遇 force/关缓存等路径会与落盘行脱节）
   const thisRunCacheHits = rows.filter((r) => r.cached === true).length;
   const stats = buildStats({ rows: merged, auditEntries, quotaN: ctx.cfg.knowledgePointLength, cacheHits: thisRunCacheHits, durationSec });
+  stats.atomicity = ctx.cfg.atomicityAudit ? { ...atomStats } : { off: true }; // Stage 1B 汇总（audited/splits/rewrites/needsReview/failed）
   const relationsRows = merged.flatMap((r) =>
     (r.relations || []).map((rel) => ({
       documentId: r.documentId,
@@ -641,6 +768,7 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
       relations: stats.relations,
       cacheHits: stats.cacheHits,
       underDelivered: stats.underDelivered,
+      atomicity: stats.atomicity,
       keepAssessed: stats.keepAssessed,
       byKeepDisposition: stats.byKeepDisposition,
     },

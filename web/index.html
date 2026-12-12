@@ -183,6 +183,7 @@
           <input type="text" id="set-kn-timeout" style="width: 120px" />
         </label>
         <label class="checkbox-field" style="margin-top: 22px"><input type="checkbox" id="set-kn-cache" checked /> 知识缓存（内容/提示词/模型/配额不变时复用逐块提取结果，支持断点续跑）</label>
+        <label class="checkbox-field"><input type="checkbox" id="set-kn-atom" checked /> 原子性审计 Stage 1B（提取后逐点审查命题边界：keep/split/rewrite/needs_review；每块额外 1 次调用，失败保留原清单）</label>
         <label class="field">
           <span>仅切分前 N 块（0=全部）</span>
           <input type="text" id="set-chunklimit" style="width: 120px" />

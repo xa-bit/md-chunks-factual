@@ -727,7 +727,7 @@ KN_CHUNK.charLen = KN_CHUNK.content.length;
 
 function knSettings(overrides = {}) {
   const s = sanitizeSettings({});
-  s.taskConfig.knowledgeExtraction = { enabled: true, modelKey: "primary", knowledgePointLength: 2000, timeoutMs: 5000, retries: 0, concurrency: 1, cache: true, prompt: "", ...overrides };
+  s.taskConfig.knowledgeExtraction = { enabled: true, modelKey: "primary", knowledgePointLength: 2000, timeoutMs: 5000, retries: 0, concurrency: 1, cache: true, prompt: "", atomicityAudit: false, ...overrides };
   s.models = { primary: { endpoint: "http://127.0.0.1:9/v1", apiKey: "", modelId: "mock-model", modelName: "mock", temperature: 0.5, maxTokens: 2048 } };
   return s;
 }
@@ -838,6 +838,87 @@ async function knowledgeTests() {
   check("低产标记：重试后仍不足 → 接受结果但 underDelivered=true（仅 2 次调用）", stCalls === 2 && stRes.underDelivered === true && stRes.inventory.points.length === 1, { stCalls, under: stRes.underDelivered });
   const okRes = await knowledge.extractKnowledgeForChunk({ chunk: KN_CHUNK, settings: knSettings({ retries: 0 }), callModel: async () => KN_VALID_INVENTORY, log: () => {} });
   check("正常路径：点数达标 → 单次调用、无标记（不打扰既有行为）", okRes.underDelivered === false && okRes.salvaged === false);
+
+  console.log("== 知识提取：Stage 1B 原子性审计（预警信号 / 校验 / 应用 / 失败保护） ==");
+  check("预警信号：长命题/多分句/多句只标记不拆分", (() => {
+    const w1 = knowledge.atomicityWarningsOf({ proposition: "x".repeat(800) });
+    const w2 = knowledge.atomicityWarningsOf({ proposition: "A; B; C" });
+    const w3 = knowledge.atomicityWarningsOf({ proposition: "One. Two. Three. Four." });
+    const w4 = knowledge.atomicityWarningsOf({ proposition: "Short single claim." });
+    return w1.includes("very_long_proposition") && w2.includes("multiple_semicolon_clauses") && w3.includes("many_sentences") && w4.length === 0;
+  })());
+  // 校验：split 证据未逐字匹配 → 回退 keep；未知 id 剔除；漏评补 keep(not_audited)；非法 decision → needs_review
+  const normRes = knowledge.normalizeAtomicityReviews({
+    atomicity_reviews: [
+      { node_id: "K1", decision: "split", reason: "merged claims", issues: ["multiple_primary_objective"], split_propositions: [
+        { proposition: "Child one.", source_evidence: ["proportional to the product of the gas transfer velocity"] },
+        { proposition: "Child two.", source_evidence: ["NOT VERBATIM IN SOURCE AT ALL"] },
+      ] },
+      { node_id: "K2", decision: "bogus", reason: "bad decision" },
+      { node_id: "KX", decision: "keep", reason: "unknown id" },
+    ],
+  }, ["K1", "K2", "K3"], { log: () => {}, text: KN_CHUNK.content });
+  const nrevK1 = normRes.reviews.find((r) => r.node_id === "K1");
+  const nrevK2 = normRes.reviews.find((r) => r.node_id === "K2");
+  const nrevK3 = normRes.reviews.find((r) => r.node_id === "K3");
+  check("审计校验：split 子命题证据须逐字匹配原文（不足 → 回退 keep 并记录）", nrevK1.decision === "keep" && nrevK1.issues.includes("split_evidence_unsupported"));
+  check("审计校验：非法 decision → needs_review；未知 id 剔除；漏评补 keep(not_audited)", nrevK2.decision === "needs_review" && normRes.reviews.length === 3 && nrevK3.decision === "keep" && nrevK3.issues.includes("not_audited"));
+  // 应用：split 生成子点（继承元数据 + 溯源）、rewrite 保留原文、关系重定向、ID 重编、绝不删点
+  const baseInv = knowledge.normalizeInventory(JSON.parse(KN_VALID_INVENTORY), { log: () => {}, text: KN_CHUNK.content });
+  const appRes = knowledge.applyAtomicityDecisions(baseInv, [
+    { node_id: "K1", decision: "split", reason: "two claims", issues: ["multiple_primary_objectives"], splitPropositions: [
+      { proposition: "Flux is proportional to transfer velocity.", sourceEvidence: ["proportional to the product of the gas transfer velocity"] },
+      { proposition: "Flux depends on partial pressure difference.", sourceEvidence: ["partial pressure difference"] },
+    ], suggestedRelations: [{ from: 0, to: 1, relationship: "Two factors jointly determine flux.", relationType: "dependency", direction: "UNDIRECTED", evidence: ["product of the gas transfer velocity and the partial pressure difference"] }] },
+    { node_id: "K2", decision: "rewrite", reason: "scope fix", issues: [], rewriteProposition: "Field studies report transfer velocities of 10-20 cm per hour at high wind." },
+  ], { log: () => {} });
+  const ap = appRes.inventory.points;
+  check("审计应用：split 父点 → 2 子点（顺序 ID 重编 K1..K3，子点带 parent 溯源）", ap.length === 3 && ap[0].id === "K1" && ap[1].id === "K2" && ap[2].id === "K3" && ap[0].atomicityAudit.parentId === "K1" && ap[0].knowledgeType === "quantitative_relationship" && ap[2].atomicityAudit.originalProposition.includes("Field studies report"));
+  check("审计应用：关系重定向（父点 → 首子点）+ suggested_relations 落地 + 不悬空", appRes.inventory.relations.length === 2 && appRes.inventory.relations.every((r) => ["K1", "K2", "K3"].includes(r.source) && ["K1", "K2", "K3"].includes(r.target)));
+  // 端到端：atomicityAudit 开启 → 每块多 1 次审计调用；审计缓存可复用；失败保留原清单
+  const atomChunk = { ...KN_CHUNK, index: 21 };
+  const atomDir = fs.mkdtempSync(path.join(os.tmpdir(), "mdcf-kn-atom-"));
+  const atomS = knSettings({ atomicityAudit: true });
+  const { recordUsage: recAtomUsage } = require("../server/llm"); // 块位于 e2e 区 recordUsage 导入之前，局部引用避免 TDZ
+  let atomStage1 = 0, atomStageB = 0, atomStage2 = 0;
+  const atomMock = async (cfg, prompt, opts) => {
+    recAtomUsage(opts.tokens, opts.stage, { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }, "stop");
+    if (String(prompt).includes("Atomicity Audit")) {
+      atomStageB++;
+      return JSON.stringify({ atomicity_reviews: [
+        { node_id: "K1", decision: "split", reason: "merged mechanism and empirical range", issues: ["multiple_primary_objectives"], split_propositions: [
+          { proposition: "The CO2 flux is proportional to the gas transfer velocity.", source_evidence: ["proportional to the product of the gas transfer velocity"] },
+          { proposition: "The CO2 flux is proportional to the partial pressure difference.", source_evidence: ["partial pressure difference"] },
+        ] },
+        { node_id: "K2", decision: "keep", reason: "one empirical claim" },
+      ] });
+    }
+    if (String(prompt).includes("Questionability Assessment")) {
+      atomStage2++;
+      return JSON.stringify({ assessments: [{ node_id: "K1", disposition: "eligible", reason: "r" }] });
+    }
+    atomStage1++;
+    return KN_VALID_INVENTORY;
+  };
+  const rAtom = await kpipe.runKnowledgeForChunks({ chunks: [atomChunk], stem: "kn-atom", saveDir: atomDir, settings: atomS, documentTitle: "T", callModel: atomMock, preflight: knPreflight, force: true });
+  check("端到端(1B)：split 生效（2 点 → 3 点）+ 每块调用 = Stage1 + 1B + Stage2", rAtom.rows[0].knowledge.length === 3 && atomStage1 === 1 && atomStageB === 1 && atomStage2 === 1, { s1: atomStage1, s1b: atomStageB, s2: atomStage2 });
+  check("端到端(1B)：stats.atomicity 汇总 + 子点带溯源 + Stage 2 对全部点评估", rAtom.stats.atomicity.splits === 1 && rAtom.stats.atomicity.newChildren === 2 && rAtom.rows[0].knowledge[0].atomicityAudit.parentId === "K1" && rAtom.rows[0].knowledge.every((p) => p.individualAssessment));
+  const callsAfterAtom1 = atomStage1 + atomStageB + atomStage2;
+  const rAtom2 = await kpipe.runKnowledgeForChunks({ chunks: [atomChunk], stem: "kn-atom", saveDir: atomDir, settings: atomS, documentTitle: "T", callModel: atomMock, preflight: knPreflight });
+  check("端到端(1B)：审计缓存复用（Stage 1/1B/2 全命中 → 0 次调用）", atomStage1 + atomStageB + atomStage2 === callsAfterAtom1);
+  // 失败路径：审计调用抛错 → 保留 Stage 1 原清单（2 点），仅记录 atomicityError
+  const atomDir2 = fs.mkdtempSync(path.join(os.tmpdir(), "mdcf-kn-atom2-"));
+  let atomFailB = 0;
+  const atomFailMock = async (cfg, prompt, opts) => {
+    recAtomUsage(opts.tokens, opts.stage, { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }, "stop");
+    if (String(prompt).includes("Atomicity Audit")) { atomFailB++; throw new Error("audit model down"); }
+    if (String(prompt).includes("Questionability Assessment")) return JSON.stringify({ assessments: [{ node_id: "K1", disposition: "eligible", reason: "r" }] });
+    return KN_VALID_INVENTORY;
+  };
+  const rAtomFail = await kpipe.runKnowledgeForChunks({ chunks: [atomChunk], stem: "kn-atom2", saveDir: atomDir2, settings: atomS, documentTitle: "T", callModel: atomFailMock, preflight: knPreflight, force: true });
+  check("端到端(1B)失败保护：审计失败 → 原清单不丢（2 点保留）、记录错误、管线继续", atomFailB === 2 && rAtomFail.rows[0].knowledge.length === 2 && rAtomFail.stats.atomicity.failed === 1 && rAtomFail.stats.success === 1);
+  fs.rmSync(atomDir, { recursive: true, force: true });
+  fs.rmSync(atomDir2, { recursive: true, force: true });
 
   console.log("== 知识提取：缓存键与文件名 ==");
   const ck1 = kpipe.cacheKeyFor({ contentHash: "h1", promptHash: "p1", modelId: "m1", knowledgePointLength: 2000, temperature: 0.5 });

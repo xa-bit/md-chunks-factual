@@ -390,6 +390,7 @@ function currentSettings() {
         retries: Number($("set-kn-retries").value) || 0,
         concurrency: Math.max(1, Number($("set-kn-conc").value) || 1),
         cache: $("set-kn-cache").checked,
+        atomicityAudit: $("set-kn-atom").checked,
         prompt: $("set-kn-prompt").value,
       },
     },
@@ -422,6 +423,7 @@ function applySettings(s) {
   $("set-kn-retries").value = s.taskConfig?.knowledgeExtraction?.retries ?? 1;
   $("set-kn-timeout").value = s.taskConfig?.knowledgeExtraction?.timeoutMs ?? 600000;
   $("set-kn-cache").checked = s.taskConfig?.knowledgeExtraction?.cache !== false;
+  $("set-kn-atom").checked = s.taskConfig?.knowledgeExtraction?.atomicityAudit !== false;
   $("set-kn-prompt").value = s.taskConfig?.knowledgeExtraction?.prompt || "";
   renderModels(s.models || {});
 }
