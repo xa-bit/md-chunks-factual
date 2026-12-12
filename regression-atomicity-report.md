@@ -230,6 +230,75 @@ v2 = v1（git 43d056c 的 KNOWLEDGE_ANALYSIS_PROMPT_EN，逐字未动）+ 在 Gr
 
 ```text
 ### Atomicity and Independent Examinability
+
+#### Default Knowledge Unit
+
+Each knowledge point must express ONE primary scientific claim: one claim, relationship, mechanism, definition, principle, quantitative relationship, model, empirical finding, or limitation.
+
+A knowledge point may contain multiple sentences or clauses if they are necessary to express that single claim completely.
+
+#### Independent Examinability Test
+
+For every candidate knowledge point, apply this test:
+
+1. Identify the distinct scientific claims contained in the proposition.
+2. Determine whether any claim can independently support a meaningful, self-contained scientific question.
+3. Determine whether independently examinable claims have distinct expected answers or scientific objectives.
+4. If two or more claims can be independently examined, split them into separate knowledge points.
+5. If the claims are inseparable components of one scientific mechanism, retain them together.
+
+Do NOT merge claims simply because they:
+
+- Appear in adjacent sentences or in the same paragraph.
+- Belong to the same chapter or scientific topic.
+- Use related scientific terminology.
+- Participate in a broader scientific system.
+
+#### Typical Cases Requiring Separation
+
+Separate knowledge points when the source describes:
+
+- Different physical mechanisms or processes.
+- Independent relationships between different variables.
+- A general scientific principle and a study-specific empirical finding.
+- A scientific mechanism and a separate measurement or application method.
+- A model formulation and separately examinable fitted parameters.
+- A model's theoretical assumptions and an independent empirical performance result.
+- Different models with distinct assumptions or applicability.
+- Different limitations or consequences that have independent scientific meanings.
+
+#### Cases That Must Remain Together
+
+Do NOT split a knowledge point merely because it contains:
+
+- Multiple variables.
+- Multiple sentences.
+- Multiple mathematical terms.
+- Several necessary steps in one causal mechanism.
+- Essential conditions and assumptions.
+- A formula and the variables required to interpret it.
+- Necessary qualifications defining the applicability of the same proposition.
+
+A quantitative relationship normally retains its variables, mathematical form, and necessary assumptions together. A model proposition may retain its defining assumptions and applicability conditions when they jointly characterize that model. A long mathematical derivation may represent one coherent knowledge unit.
+
+#### Relationship Preservation
+
+When two scientific claims are separated, do not lose their relationship: represent scientifically meaningful relationships in "knowledge_relations" (a principle may found a model; a process may influence another; a formulation may describe a relationship; an empirical result may support or constrain an interpretation).
+
+The existence of a relationship between two knowledge points is NOT a reason to merge them into one proposition.
+
+#### Scientific Scope and Evidence Fidelity
+
+Every proposition must preserve the scope and strength of its supporting evidence:
+
+- Do not turn a qualified statement into a universal scientific claim.
+- Preserve essential assumptions, conditions, uncertainty, and applicability.
+- Do not introduce stronger terms such as "always", "only", "governing", or "directly causes" unless supported by the source.
+- Do not replace the source's terminology with a stronger or more specific interpretation.
+- Do not infer additional mechanisms merely to make a proposition more complete.
+- Every "source_evidence" item must support the complete proposition, not just one clause within it.
+
+If different clauses require unrelated evidence and represent independent claims, separate them.
 ```
 
 ### B-2 原子性审计提示词（atomicity-audit-v1，全文）
