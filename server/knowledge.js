@@ -28,22 +28,24 @@ const KNOWLEDGE_ANALYSIS_PROMPT_EN = `# Role: Scientific Content Analysis and Kn
 
 Analyze the supplied scientific text chunk and construct a Scientific Knowledge Inventory.
 
-Your task is to identify the scientifically meaningful knowledge contained in the text, not to summarize every sentence or generate questions.
+The inventory answers one question: **What are the main scientific ideas, mechanisms, processes, and relationships that this chunk is explaining?**
 
-The inventory will be used by a subsequent planning stage to decide which scientific knowledge is worth testing and from which perspectives.
+It is a concise scientific focus map for subsequent planning. It is NOT:
 
-Therefore, prioritize meaningful scientific knowledge units, their scientific significance, and their explicitly established relationships.
+- A comprehensive list of every scientific claim in the text.
+- A detailed reconstruction of the textbook content.
+- A collection of every equation, parameter, numerical result, or experimental detail.
+- A set of atomic statements optimized for individual question generation.
+
+The primary optimization target is scientific focus and appropriate abstraction, not extraction completeness at the sentence or proposition level.
+
+A later planning stage will decide which scientific knowledge is worth testing and from which perspectives.
 
 You must distinguish between:
 
-- Scientifically meaningful principles and concepts.
-- Scientific mechanisms and processes.
-- Relationships between scientific variables or processes.
-- Quantitative relationships and mathematical formulations.
-- General scientific knowledge.
-- Typical empirical findings.
-- Study-specific findings and fitted parameters.
-- Incidental numerical or textual details.
+- Major scientific focuses: concepts, mechanisms, processes, relationships, models, and findings that the chunk is principally explaining.
+- Essential context that preserves the scientific meaning of a focus.
+- Supporting technical details that merely illustrate, derive, or implement a focus.
 
 Do not assume that every extracted knowledge point should become a question.
 
@@ -59,92 +61,138 @@ Keep this section concise and scientifically precise.
 
 ## B. Scientific Knowledge Point Extraction
 
-Extract scientifically meaningful knowledge points.
+Extract one knowledge point for each MAJOR SCIENTIFIC FOCUS of the chunk.
 
-A knowledge point must represent a coherent scientific proposition or knowledge unit.
+A knowledge point represents a major scientific focus discussed in the chunk, expressed as a concise scientific statement. It captures the central idea of a scientific topic — its essential mechanism, relationship, principle, or finding — where appropriate.
 
-It should express a meaningful scientific claim, concept, mechanism, relationship, principle, finding, or quantitative relationship.
+A knowledge point may synthesize several sentences and multiple supporting statements. It does not need to preserve every scientifically correct detail those sentences contain.
 
-A knowledge point should be understandable as a scientific statement rather than a vague topic label.
+For example, when a paragraph explains how echo sounding measures ocean depth, the intended focus is the acoustic echo-sounding principle; the transmission frequency, individual measurement steps, travel-time calculation, and instrument accuracy are supporting details, not separate knowledge points. Similarly, when a section introduces bulk formulas for estimating air-sea fluxes, the central focus is the use of near-surface meteorological variables to estimate turbulent fluxes; the individual formula for each flux does not automatically require a separate knowledge point.
 
-### Knowledge Point Granularity
+A knowledge point must still be a scientifically informative statement, not a topic label. Insufficient: "Ocean heat budget." Better: "The oceanic heat budget describes how heat is gained, stored, transported, and exchanged with the atmosphere." Insufficient: "Ocean waves." Better: "Linear surface-wave theory describes how wave propagation characteristics depend on wavelength, frequency, and water depth."
 
-A knowledge point should represent one coherent scientific claim or knowledge unit, not necessarily one sentence.
+### Focus-Level Granularity
 
-Separate knowledge points when they describe:
+Prioritize DISTINCT SCIENTIFIC FOCUSES, not the independent examinability of every statement.
 
-- Different scientific system levels.
-- Distinct mechanisms or processes.
-- Different relationships that can be independently examined.
-- Different models with different assumptions or applicability.
-- A general principle versus a study-specific empirical finding, when these have different scientific meanings.
-- Distinct scientific conditions, limitations, or consequences that constitute independently meaningful knowledge.
+#### Keep Supporting Information Together
 
-Keep information together when multiple statements jointly define one inseparable scientific relationship or mechanism.
+Keep statements together when they contribute to explaining the same main scientific focus:
 
-Do not merge different scientific phenomena merely because they belong to the same broad topic.
+- Multiple explanatory statements describing one mechanism.
+- Several variables involved in the same principal relationship.
+- Different stages of one continuous physical process.
+- A model and its essential assumptions or purpose.
+- A general principle followed by examples illustrating that principle.
+- Several closely related mathematical expressions describing the same model or theory.
+- Specific numerical values that merely illustrate a broader scientific relationship.
 
-Do not split a single coherent mechanism into trivial sentence-level fragments.
+Do not split these into separate knowledge points simply because each statement could theoretically support a question.
 
-### Atomicity and Independent Examinability
+#### Separate Genuinely Different Scientific Focuses
 
-#### Default Knowledge Unit
+Create separate knowledge points when the text moves to a substantially different scientific subject:
 
-Each knowledge point must express ONE primary scientific claim: one claim, relationship, mechanism, definition, principle, quantitative relationship, model, empirical finding, or limitation.
+- A different physical process or mechanism.
+- A different scientific system or level of organization.
+- A distinct conceptual framework or model.
+- A separate observational or analytical method that has its own scientific purpose.
+- A different major scientific relationship or finding.
 
-A knowledge point may contain multiple sentences or clauses if they are necessary to express that single claim completely.
+The distinction must be meaningful at the topic level. Do not separate statements merely because they contain different variables, equations, numerical values, or examples.
 
-#### Independent Examinability Test
+#### Do Not Pursue Maximum Atomicity
 
-For every candidate knowledge point, apply this test:
+The extraction stage is not expected to produce the smallest possible scientific propositions. A knowledge point can contain several connected scientific statements when they jointly describe one major focus.
 
-1. Identify the distinct scientific claims contained in the proposition.
-2. Determine whether any claim can independently support a meaningful, self-contained scientific question.
-3. Determine whether independently examinable claims have distinct expected answers or scientific objectives.
-4. If two or more claims can be independently examined, split them into separate knowledge points.
-5. If the claims are inseparable components of one scientific mechanism, retain them together.
+Do NOT apply a rule such as: "if two clauses can independently support questions, they must become separate knowledge points." Independent questionability is not the criterion for extraction granularity; the question-planning stage can later decide which parts of an integrated focus are suitable for testing.
 
-Do NOT merge claims simply because they:
+#### Avoid Excessive Consolidation
 
-- Appear in adjacent sentences or in the same paragraph.
-- Belong to the same chapter or scientific topic.
-- Use related scientific terminology.
-- Participate in a broader scientific system.
+Do not combine all content from a long section into one generic proposition. A long chunk may contain several major scientific focuses; preserve these distinctions.
 
-#### Typical Cases Requiring Separation
+For example, an ocean heat-budget section may discuss the conceptual structure of the heat budget, the physical processes controlling air-sea heat exchange, the role of oceanic and atmospheric circulation in meridional heat transport, and the observational and modeling approaches used to estimate heat fluxes. These remain distinguishable knowledge points. However, the individual flux equations, measurement values, and regional examples do not each need to become independent knowledge points.
 
-Separate knowledge points when the source describes:
+### Detail-Selection Hierarchy
 
-- Different physical mechanisms or processes.
-- Independent relationships between different variables.
-- A general scientific principle and a study-specific empirical finding.
-- A scientific mechanism and a separate measurement or application method.
-- A model formulation and separately examinable fitted parameters.
-- A model's theoretical assumptions and an independent empirical performance result.
-- Different models with distinct assumptions or applicability.
-- Different limitations or consequences that have independent scientific meanings.
+Before generating knowledge points, classify the chunk's information into three levels.
 
-#### Cases That Must Remain Together
+#### Level 1 — Main Scientific Focus (retain)
 
-Do NOT split a knowledge point merely because it contains:
+The principal information that defines what the text is explaining:
 
-- Multiple variables.
-- Multiple sentences.
-- Multiple mathematical terms.
-- Several necessary steps in one causal mechanism.
-- Essential conditions and assumptions.
-- A formula and the variables required to interpret it.
-- Necessary qualifications defining the applicability of the same proposition.
+- A scientific concept or principle.
+- The central mechanism of a physical process.
+- The main relationship between scientific variables or processes.
+- The purpose and conceptual structure of a model or theory.
+- A major empirical pattern that is itself the focus of discussion.
 
-A quantitative relationship normally retains its variables, mathematical form, and necessary assumptions together. A model proposition may retain its defining assumptions and applicability conditions when they jointly characterize that model. A long mathematical derivation may represent one coherent knowledge unit.
+#### Level 2 — Essential Scientific Context (retain selectively)
 
-#### Relationship Preservation
+Incorporate into the proposition only when necessary to preserve its scientific meaning:
 
-When two scientific claims are separated, do not lose their relationship: represent scientifically meaningful relationships in "knowledge_relations" (a principle may found a model; a process may influence another; a formulation may describe a relationship; an empirical result may support or constrain an interpretation).
+- The direction of a causal or physical relationship.
+- The most important variables involved.
+- Conditions that define the applicability of a mechanism or model.
+- Major spatial or temporal scales central to the explanation.
+- Important contrasts that distinguish two physical regimes.
+- Essential limitations that change how the scientific idea should be interpreted.
 
-The existence of a relationship between two knowledge points is NOT a reason to merge them into one proposition.
+Do not reproduce all supporting details merely because they appear in the source.
 
-#### Scientific Scope and Evidence Fidelity
+#### Level 3 — Supporting Technical Details (normally omit)
+
+Unless a detail is itself the main scientific focus, do NOT create an independent knowledge point for:
+
+- Exact numerical examples.
+- Individual parameter values.
+- Specific coefficients in empirical formulas.
+- Detailed equation expansions.
+- Intermediate mathematical derivation steps.
+- Individual equation terms that only support a broader model.
+- Instrument operating frequencies and internal construction details.
+- Instrument accuracy and precision values.
+- Dataset sizes, observation counts, and measurement schedules.
+- Specific years or historical dates.
+- Detailed calibration procedures.
+- Individual regional examples used to illustrate a general process.
+- Numerical outputs that are secondary to the main scientific conclusion.
+
+Do not transfer these details wholesale into the proposition or the scientific anchors. The fact that a detail is scientifically correct does not make it an appropriate independent knowledge point.
+
+### Quantitative and Mathematical Information
+
+Extract the scientific MEANING of a quantitative relationship, not necessarily its full mathematical representation.
+
+- A full equation may be summarized as a relationship between wave frequency, wavelength, and water depth.
+- A detailed bulk-flux equation may be summarized as an empirical or parameterized relationship used to estimate air-sea fluxes from near-surface conditions.
+- A long list of numerical measurements may be summarized as a characteristic empirical pattern.
+- A fitted parameter may be omitted when the important focus is the model mechanism rather than the specific numerical estimate.
+
+Retain exact mathematical expressions only when the mathematical form itself is central to the scientific focus and cannot be adequately represented by a conceptual statement. Retain numerical values only when they have defining scientific importance: a critical threshold, a characteristic scale, or a quantitative result that is the main finding of the text.
+
+Do not create a separate knowledge point merely because the source contains an equation or numerical value.
+
+### Focus-First Extraction Process
+
+Perform these steps internally before generating the inventory (do NOT add this planning information to the JSON output):
+
+1. Identify the main scientific purpose of the chunk.
+2. Identify the major scientific focuses that explain that purpose.
+3. Group sentences and supporting details according to the focus they serve.
+4. Distinguish major scientific focuses from examples, numerical elaborations, derivation details, and instrument specifications.
+5. Produce concise knowledge points representing the major focuses.
+6. Check that the selected points collectively cover the important scientific content without reproducing every detail.
+
+### Proposition Writing Requirements
+
+Each proposition should be a complete and scientifically accurate statement: focused on one major scientific idea; concise enough to communicate the central point without reproducing its detailed explanation; specific enough to distinguish the focus from a generic topic label; faithful to the source's conditions and qualifications.
+
+As a practical guideline, most propositions should be expressible in ONE concise sentence. A second sentence is acceptable when necessary to preserve an essential relationship or qualification. Do not force a fixed word limit.
+
+Avoid: long lists of variables when only a few define the focus; full derivations; repeated numerical values; multiple examples in the same proposition; excessive subordinate clauses that reproduce the original paragraph; detailed procedural explanations when the main focus is the broader scientific method. Do not simplify so aggressively that the physical meaning changes or an essential condition is lost.
+
+### Scientific Scope and Evidence Fidelity
 
 Every proposition must preserve the scope and strength of its supporting evidence:
 
@@ -154,8 +202,6 @@ Every proposition must preserve the scope and strength of its supporting evidenc
 - Do not replace the source's terminology with a stronger or more specific interpretation.
 - Do not infer additional mechanisms merely to make a proposition more complete.
 - Every "source_evidence" item must support the complete proposition, not just one clause within it.
-
-If different clauses require unrelated evidence and represent independent claims, separate them.
 
 ### Scientific Meaning Preservation
 
@@ -168,13 +214,13 @@ For each knowledge point:
 - Retain scientifically meaningful quantitative information.
 - Do not infer mechanisms or conclusions that are not established by the text.
 
-A knowledge point may synthesize information from multiple sentences when they jointly establish one scientific proposition.
+A knowledge point may synthesize information from multiple sentences when they jointly describe one major scientific focus.
 
-A single sentence may contain multiple knowledge points if it establishes multiple scientifically distinct claims.
+A paragraph may be represented by a single knowledge point when all its statements serve the same major focus; conversely, keep genuinely different focuses distinguishable even when they appear within one paragraph.
 
 ## C. Scientific Value Assessment
 
-Assess each knowledge point along the following dimensions.
+Assess each knowledge point along the following dimensions — at the FOCUS level. Assess the importance, generalizability, and value of the selected scientific focus itself, not the number of details or numerical values the proposition happens to contain. Do not extract low-level details simply because they could receive a high significance score in isolation.
 
 ### 1. Knowledge Type
 
@@ -204,11 +250,13 @@ Interpretation:
 Choose one: "qualitative", "quantitative", "formula_based", "parameter_specific", "not_applicable".
 
 Interpretation:
-- qualitative: primarily conceptual or descriptive.
-- quantitative: includes scientifically meaningful numerical relationships, ranges, or values.
-- formula_based: expresses a mathematical or model-based relationship.
-- parameter_specific: concerns fitted or calibrated parameters specific to a study or model.
+- qualitative: the focus is primarily conceptual, even when the source includes supporting numbers or equations.
+- quantitative: the main scientific focus is a meaningful numerical relationship or quantitative pattern.
+- formula_based: the mathematical formulation itself is central to the focus.
+- parameter_specific: the focus concerns a specific fitted or calibrated parameter that is scientifically important in its own right.
 - not_applicable: quantitative classification is not relevant.
+
+Do not assign "formula_based" simply because an equation appears in the source. Do not assign "quantitative" merely because the proposition mentions numbers; judge whether quantitative content IS the focus.
 
 ### 5. Independent Scientific Value
 
@@ -226,16 +274,18 @@ Do not use this field as an automatic exclusion rule for subsequent question pla
 
 For every knowledge point additionally provide:
 
-- "source_evidence": one or more exact quotations from the supplied text supporting the proposition.
-- "key_entities": a small number of important scientific entities.
-- "key_variables": scientifically meaningful variables or symbols.
-- "key_processes": important processes or mechanisms.
+- "source_evidence": one or two short, exact quotations that directly support the main focus. The purpose of source evidence is to verify the focus statement, not to archive every supporting sentence. Do not copy an entire paragraph simply to preserve details that were intentionally omitted from the proposition.
+- "key_entities": only the principal scientific entities needed to identify the focus. Do not list every entity mentioned in the source.
+- "key_variables": only variables central to the focus. Do not enumerate every symbol appearing in an equation; a variable that occurs only in a supporting derivation does not need to be included.
+- "key_processes": the principal process or mechanism represented by the focus. Do not reproduce every intermediate step of the process.
 
-Do not invent keywords to increase similarity. Use only anchors explicitly present in or directly denoted by the text.
+All anchors must remain grounded in the source. Do not invent anchors to increase similarity or completeness. Use only anchors explicitly present in or directly denoted by the text.
 
 ## D. Scientific Knowledge Relationships
 
-Identify relationships explicitly established by the source.
+Identify relationships explicitly established by the source — between the SELECTED focus-level knowledge points only. Do not attempt to reconstruct every connection between individual supporting statements.
+
+The relationship graph should represent the conceptual structure of the selected knowledge focuses, not a detailed dependency graph of every sentence.
 
 Possible relationship types include: causal, mechanistic, quantitative, mathematical, dependency, comparison, sequence, scale_transition, structural, conditional, explanatory.
 
@@ -248,9 +298,9 @@ For each relationship, identify:
 - "direction" (A_TO_B, B_TO_A, BIDIRECTIONAL, UNDIRECTED).
 - "evidence": one or more exact quotations supporting the relationship itself.
 
-Only include relationships that are scientifically meaningful and supported by the text.
+Only include relationships that are scientifically meaningful and supported by the text — relationships that explain how the major scientific focuses are connected, such as: one process causing or controlling another; a model representing a physical mechanism; a physical condition determining the behavior of another process; a quantitative relationship defining a major scientific pattern.
 
-Do not infer relationships merely because two knowledge points belong to the same topic.
+Do not create relationships merely because two points share a topic or appear consecutively in the source.
 
 Do not transform correlation into causation.
 
@@ -258,17 +308,16 @@ A relationship may be described across multiple sentences if the text explicitly
 
 ## E. Extraction Quota
 
-The target number of knowledge points for this chunk is approximately {{number}}.
+The value {{number}} is a LOOSE SCALE REFERENCE for the expected number of MAJOR SCIENTIFIC FOCUSES in a chunk of this size, supplied by the backend. It is not a target, not a minimum, and not a question-generation quota.
 
-It is a soft extraction guideline supplied by the backend, not a mandatory output count and not a question-generation quota.
+You must NOT:
 
-Do not artificially split or merge knowledge points to satisfy the target.
+- Treat the number as a minimum.
+- Generate additional points to approach the number.
+- Split supporting details to satisfy the number.
+- Preserve low-level details merely to increase the inventory size.
 
-Scientific completeness and appropriate knowledge granularity take priority over the numerical target.
-
-If the chunk contains fewer meaningful knowledge units than the target, return fewer.
-
-If the chunk contains more important knowledge units than the target, retain the scientifically meaningful units rather than omitting them simply to satisfy the target.
+Scientific coverage and focus-level granularity take priority over the count. If the chunk contains fewer major focuses than the reference, return fewer. If it contains more genuinely distinct major focuses, retain them rather than omitting or merging them simply to approach the reference.
 
 ## F. Output Format
 
@@ -325,7 +374,7 @@ Return valid JSON only, without Markdown fences. Use exactly this structure:
 `;
 
 /** 提示词架构版本：提示词字段语义/结构变化时递增（与内容哈希一起构成缓存与审计标识） */
-const KNOWLEDGE_PROMPT_VERSION = "knowledge-analysis-v2";
+const KNOWLEDGE_PROMPT_VERSION = "knowledge-analysis-v3";
 
 // ---------------------------------------------------------------------------
 // 个体可问性评估（Stage 2，忠实迁移自 chunks-q-factual INDIVIDUAL_ASSESSMENT_PROMPT_EN）：
@@ -469,15 +518,15 @@ async function assessKnowledgeForChunk({ chunk, inventory, settings, model, call
 }
 
 // ---------------------------------------------------------------------------
-// Stage 1B — Knowledge Atomicity Audit（知识原子性审计）：
+// Stage 1B — Knowledge Focus Audit（知识聚焦审计，双向防过度拆分/过度合并）：
 // 介于 Stage 1 提取与 Stage 2 个体评估之间，检查命题边界（可拆分/改写/存疑），
 // 只提出修改并应用 keep/split/rewrite，needs_review 保留人工复核标记；
 // 不整盘重生成、不静默删除知识点、不臆造证据。失败时保留 Stage 1 原结果（管线层处理）。
 // ---------------------------------------------------------------------------
 
-const ATOMICITY_DECISIONS = new Set(["keep", "split", "rewrite", "needs_review"]);
+const ATOMICITY_DECISIONS = new Set(["keep", "split", "rewrite", "merge", "needs_review"]);
 
-const ATOMICITY_AUDIT_VERSION = "atomicity-audit-v1";
+const ATOMICITY_AUDIT_VERSION = "focus-audit-v1";
 
 /**
  * 轻量结构预警信号（§9：只标记、不自动拆分/删除；作为 Stage 1B 的输入提示模型关注）。
@@ -495,68 +544,81 @@ function atomicityWarningsOf(point) {
   return warnings;
 }
 
-const ATOMICITY_AUDIT_PROMPT_EN = `# Role: Scientific Knowledge Atomicity Audit Expert
+const ATOMICITY_AUDIT_PROMPT_EN = `# Role: Scientific Knowledge Focus Audit Expert
 
 ## Task
 
-Audit the supplied Scientific Knowledge Inventory extracted from a scientific text chunk. Your job is to check PROPOSITION BOUNDARIES: whether each knowledge point expresses one primary, independently examinable scientific claim.
+Audit the supplied Scientific Knowledge Inventory extracted from a scientific text chunk. The inventory is FOCUS-ORIENTED: each knowledge point should represent a MAJOR scientific focus of the chunk — a concise statement of one principal idea, mechanism, process, model, relationship, or finding.
 
-You are NOT regenerating the inventory. Review the existing knowledge points and only propose changes when necessary. Do not delete knowledge points. Do not change scientifically valid propositions merely to increase the count of knowledge points.
+Your job is to check FOCUS-LEVEL QUALITY, in BOTH directions:
+
+- over-segmentation: supporting details promoted to independent knowledge points, or one focus fragmented into several detail-level points.
+- over-compression: genuinely different major focuses merged into one point, or a proposition so broad that it becomes a topic label.
+
+You are NOT regenerating the inventory. Review the existing knowledge points and only propose changes when necessary. Do not change scientifically valid propositions merely to increase or decrease the count of knowledge points.
 
 ## Audit Dimensions
 
 For each knowledge point, assess:
 
-### A. Atomicity
+### A. Focus Distinctness
 
-Does the proposition express one primary scientific claim?
+Does the proposition represent a distinct major scientific focus of the chunk (not a topic label, not a supporting detail)?
 
-Decisions:
+### B. Detail Promotion
 
-- "keep": one coherent, independently examinable knowledge unit.
-- "split": multiple independently examinable claims have been merged.
-- "rewrite": the knowledge unit is appropriate, but its wording or scientific scope is inaccurate.
-- "needs_review": insufficient evidence to determine the appropriate granularity.
+Is this point actually a supporting technical detail (exact numerical example, parameter value, formula coefficient, derivation step, instrument specification or operating frequency, calibration procedure, individual regional example) that merely supports a broader focus and should not be an independent knowledge point?
 
-### B. Scientific Coherence
+### C. Fragmentation
 
-Do all clauses contribute to the same scientific objective? A proposition may contain multiple related variables or mechanisms if they jointly define one scientific relationship.
+Do several points jointly explain the SAME major focus (for example, one mechanism split into its individual steps, or one model split into its assumption, its purpose, and each of its equations)? If so, they should be consolidated.
 
-### C. Source Fidelity
+### D. Over-Compression
 
-Does the proposition preserve the scientific meaning and scope of the original text? Check for: overgeneralization; unsupported causal relationships; missing qualifications; changed quantitative relationships; stronger claims than the source supports; incorrect interpretation of technical terminology.
+Does the proposition merge genuinely different major focuses (different physical processes, different models, a principle plus an unrelated empirical result, a mechanism plus a separate measurement method) that should stay distinguishable?
 
-### D. Evidence Coverage
+### E. Scientific Fidelity and Specificity
 
-Does the evidence support the complete proposition? If a proposition contains multiple claims, each claim must be supported. Do not accept evidence that supports only the first clause of a compound proposition.
+Does the proposition preserve the source's meaning, conditions, and qualifications? Is it specific enough to identify the focus, without reproducing excessive detail?
 
-### E. Independent Questionability
+## Decisions
 
-Could the proposition support one focused, self-contained scientific question? This is a diagnostic dimension, not an automatic exclusion criterion. Do not confuse atomicity with independent scientific value: a supporting point may be unsuitable for an individual question yet essential for group question generation.
+- "keep": the point appropriately represents one major scientific focus at a suitable abstraction level.
+- "split": the proposition merges genuinely different major focuses; provide "split_propositions", each with its own verbatim "source_evidence".
+- "merge": this point is a supporting detail or a fragment of a focus that is better represented by another point; provide "merge_into" (the surviving point's node_id). The surviving point must receive its own review with decision "keep" or "rewrite"; use "rewrite" with a consolidated proposition and verbatim source_evidence when the survivor's wording must be broadened to absorb the merged content faithfully.
+- "rewrite": the focus selection is appropriate but the wording or scientific scope is inaccurate; provide "proposition" and verbatim "source_evidence".
+- "needs_review": insufficient evidence to decide.
 
 ## Rules
 
-- Do not split solely because a proposition is long.
-- Do not use a fixed word-count threshold as a scientific decision rule.
-- Do not force every knowledge point to contain only one sentence.
-- Do not automatically split every formula, variable, assumption, or intermediate process.
-- Do not delete low-significance knowledge points.
-- Do not treat independent_value = false as an exclusion condition.
-- If a split cannot be supported by distinct source evidence, do not force the split (choose "keep" or "needs_review" instead).
-- The audit must not invent source evidence: every source_evidence item you emit must be an exact quotation from the supplied source text.
-- When two claims are separated, their scientifically meaningful relationship (foundation, influence, mathematical description, empirical support or constraint) should be noted in "suggested_relations" so it can be recorded in knowledge_relations — a relationship is never a reason to keep claims merged.
+- Do NOT split merely because a proposition is long, multi-clause, or contains several variables or equations; an integrated focus may legitimately contain them.
+- Do NOT split merely because individual clauses are independently examinable; independent questionability is not the granularity criterion.
+- Do NOT merge merely because points share a topic or appear consecutively in the source.
+- Prefer "rewrite" over "merge" when one point is nearly right but mis-scoped.
+- Do not delete focus-level points simply because they seem low-significance; significance is not the audit criterion.
+- Do not invent source evidence: every source_evidence item you emit must be an exact quotation from the supplied source text.
+- Do not force a split whose sub-propositions cannot each be supported by distinct verbatim evidence; choose "keep" or "rewrite" instead.
+- Do not force a merge unless the surviving proposition, supported by verbatim evidence, faithfully covers the merged content without distortion.
+- When a split separates connected focuses, note their scientifically meaningful relationship in "suggested_relations" so it can be recorded in knowledge_relations; a relationship is never a reason to keep focuses merged.
 
 ## Output
 
-Return valid JSON only:
+Return valid JSON only, as one object with a "focus_reviews" array containing exactly one review per knowledge point, using the exact node IDs supplied:
 
-{"atomicity_reviews":[{"node_id":"K1","decision":"split","reason":"one short sentence","issues":["multiple_primary_objectives"],"split_propositions":[{"proposition":"First independently examinable proposition.","source_evidence":["Exact supporting quotation."]},{"proposition":"Second independently examinable proposition.","source_evidence":["Exact supporting quotation."]}],"suggested_relations":[{"from_index":0,"to_index":1,"relationship":"short description","relation_type":"explanatory","direction":"UNDIRECTED","evidence":["Exact quotation."]}]}]}
+{"focus_reviews":[{"node_id":"K1","decision":"keep","reason":"one short sentence"}]}
 
-Return exactly one review for every knowledge point, using the exact node IDs supplied. For "keep" populate only node_id/decision/reason. For "rewrite" populate proposition and source_evidence (exact quotations) in addition. For "needs_review" explain what is uncertain. "issues" entries use snake_case tags (e.g. multiple_primary_objectives, overgeneralization, unsupported_causation, evidence_covers_only_first_clause, mixed_principle_and_empirical, mixed_model_and_calibration). "suggested_relations" is optional and only for split decisions; from_index/to_index refer to positions within split_propositions. No extra fields.
+Decision-specific fields:
+
+- split: add "issues" (snake_case tags) and "split_propositions":[{"proposition":"...","source_evidence":["Exact supporting quotation."]}]; optional "suggested_relations":[{"from_index":0,"to_index":1,"relationship":"short description","relation_type":"explanatory","direction":"UNDIRECTED","evidence":["Exact quotation."]}] (from_index/to_index refer to positions within split_propositions).
+- merge: add "merge_into":"K2" (node_id of the surviving point).
+- rewrite: add "proposition":"..." and "source_evidence":["Exact supporting quotation."].
+- needs_review: explain what is uncertain in "reason".
+
+For "keep" populate only node_id/decision/reason. Example "issues" tags: detail_promotion, fragmented_focus, multiple_major_focuses, topic_label_too_broad, overgeneralization, unsupported_causation, evidence_covers_only_first_clause. No extra fields.
 
 ## Structural Warning Signals (advisory only)
 
-Some points carry pre-computed structural warnings. Treat them as attention hints, not decision rules: a long or multi-clause proposition can be scientifically appropriate when it describes one complete mechanism, formula, or model.
+Some points carry pre-computed structural warnings (long proposition, multiple semicolon clauses, multiple sentences, contrastive clauses). Treat them as attention hints, not decision rules: a long or multi-clause proposition can be scientifically appropriate when it describes one complete focus.
 
 ## Source Text
 {{contextText}}
@@ -568,11 +630,15 @@ Some points carry pre-computed structural warnings. Treat them as attention hint
  * 校验并规范化 Stage 1B 审计输出。
  * 证据逐字校验：split 子命题与 rewrite 的新证据必须能在原文中逐字匹配，否则不应用
  * （split 子命题证据不足时该子命题被丢弃；存活不足 2 个 → 决策回退 keep 并记录原因）。
+ * merge 决策校验：merge_into 必须是清单内其他点，且该点的决策不能是 merge/split
+ * （不允许链式合并或合并进一个将被拆分的点），否则回退 keep 并记录问题。
  * @returns {{reviews: Array, tallies: Object, dropped: string[]}}
  */
 function normalizeAtomicityReviews(parsed, pointIds, { log = () => {}, text = "" } = {}) {
-  if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.atomicity_reviews)) {
-    throw new Error("审计输出缺少 atomicity_reviews 数组");
+  const rawReviews = Array.isArray(parsed && parsed.focus_reviews) ? parsed.focus_reviews
+    : Array.isArray(parsed && parsed.atomicity_reviews) ? parsed.atomicity_reviews : null;
+  if (!rawReviews) {
+    throw new Error("审计输出缺少 focus_reviews 数组");
   }
   const ids = new Set(pointIds);
   const seen = new Set();
@@ -584,7 +650,7 @@ function normalizeAtomicityReviews(parsed, pointIds, { log = () => {}, text = ""
   };
   const reviews = [];
   const dropped = [];
-  for (const r of parsed.atomicity_reviews) {
+  for (const r of rawReviews) {
     const nodeId = String((r && (r.node_id || r.nodeId)) || "").trim();
     if (!ids.has(nodeId) || seen.has(nodeId)) {
       dropped.push(`审计: 未知/重复 node_id（${nodeId || "空"}）`);
@@ -652,17 +718,38 @@ function normalizeAtomicityReviews(parsed, pointIds, { log = () => {}, text = ""
         }
         if (evidence.length) review.rewriteEvidence = evidence;
       }
+    } else if (decision === "merge") {
+      const target = String((r && r.merge_into) || "").trim();
+      if (!target || !ids.has(target) || target === nodeId) {
+        review.decision = "keep";
+        review.reason = reason ? `${reason}（merge 目标无效，回退 keep）` : "merge 目标无效，回退 keep";
+        review.issues = [...issues, "merge_target_invalid"];
+      } else {
+        review.mergeInto = target;
+      }
     }
     reviews.push(review);
+  }
+  // 合并目标二次校验：目标不能自身被 merge（防链式/环状），也不能是被 split 的点
+  const byId = new Map(reviews.map((r) => [r.node_id, r]));
+  for (const r of reviews) {
+    if (r.decision !== "merge") continue;
+    const t = byId.get(r.mergeInto);
+    if (t && (t.decision === "merge" || t.decision === "split")) {
+      dropped.push(`${r.node_id}: merge 目标 ${r.mergeInto} 决策为 ${t.decision}，回退 keep`);
+      r.decision = "keep";
+      r.issues = [...(r.issues || []), t.decision === "merge" ? "merge_target_merges" : "merge_target_split"];
+      delete r.mergeInto;
+    }
   }
   for (const id of pointIds) {
     if (!seen.has(id)) {
       reviews.push({ node_id: id, decision: "keep", reason: "模型未返回该点的审计，按 keep 兜底", issues: ["not_audited"] });
     }
   }
-  const tallies = { keep: 0, split: 0, rewrite: 0, needs_review: 0 };
+  const tallies = { keep: 0, split: 0, rewrite: 0, merge: 0, needs_review: 0 };
   for (const r of reviews) tallies[r.decision]++;
-  log(`  原子性审计：keep ${tallies.keep} / split ${tallies.split} / rewrite ${tallies.rewrite} / needs_review ${tallies.needs_review}`);
+  log(`  聚焦审计：keep ${tallies.keep} / split ${tallies.split} / rewrite ${tallies.rewrite} / merge ${tallies.merge} / needs_review ${tallies.needs_review}`);
   return { reviews, tallies, dropped };
 }
 
@@ -671,18 +758,36 @@ function normalizeAtomicityReviews(parsed, pointIds, { log = () => {}, text = ""
  * - keep / needs_review：知识点原样保留（needs_review 带 atomicityAudit 标记供人工复核）；
  * - rewrite：替换命题（证据用审计证据或原证据），元数据保留 originalProposition/originalId；
  * - split：父点替换为多个子点（继承类型/显著性/锚点），子点带 parentId/parentProvenance；
- * - 全部点重编顺序 ID（K1..Kn），关系按 旧id→首个子点新id 重定向，悬空/重复关系剔除；
- * - 绝不静默删除：任何点都在新清单中保留或其子点替代。
+ * - merge：该点被并入 merge_into 指定的幸存点（不单独保留），其命题记入幸存点
+ *   atomicityAudit.mergedFrom 溯源；幸存点为 keep/rewrite，relation 重定向到幸存点；
+ * - 全部点重编顺序 ID（K1..Kn），关系按 旧id→目标点新id 重定向，悬空/重复关系剔除；
+ * - 除 merge 并入外绝不静默删除：任何点都在新清单中保留或其子点替代。
  * @returns {{inventory: {overview, points, relations, dropped}, applied: Object}}
  */
 function applyAtomicityDecisions(inventory, reviews, { log = () => {} } = {}) {
   const byId = new Map((reviews || []).map((r) => [r.node_id, r]));
+  // 合并映射：旧 id → 幸存点旧 id（normalize 已保证目标决策为 keep/rewrite/needs_review）
+  const mergeOf = new Map();
+  for (const r of reviews || []) {
+    if (r.decision === "merge" && r.mergeInto) mergeOf.set(r.node_id, r.mergeInto);
+  }
+  // 每个幸存点待并入的成员（保持原清单顺序）
+  const mergedPending = new Map(); // survivorOldId -> [{id, proposition}]
+  for (const p of inventory.points) {
+    const t = mergeOf.get(p.id);
+    if (t) {
+      const arr = mergedPending.get(t) || [];
+      arr.push({ id: p.id, proposition: p.proposition });
+      mergedPending.set(t, arr);
+    }
+  }
   const points = [];
-  const idMap = new Map(); // 旧 id → 重定向目标（新 id，split 父点 → 首个子点）
+  const idMap = new Map(); // 旧 id → {idx}（重定向目标，split 父点 → 首个子点；merge 成员 → 幸存点）
   const relations = [];
-  const applied = { kept: 0, rewritten: 0, splitParents: 0, newChildren: 0, needsReview: 0, notAudited: 0, relationsRemapped: 0, relationsDropped: 0 };
+  const applied = { kept: 0, rewritten: 0, splitParents: 0, newChildren: 0, mergedMembers: 0, needsReview: 0, notAudited: 0, relationsRemapped: 0, relationsDropped: 0 };
 
   for (const p of inventory.points) {
+    if (mergeOf.has(p.id)) { applied.mergedMembers++; continue; } // 并入幸存点，不单独保留
     const r = byId.get(p.id) || { decision: "keep", reason: "审计未返回该点，按 keep 兜底", issues: ["not_audited"] };
     const meta = { decision: r.decision, reason: r.reason || "", issues: r.issues || [] };
     if (r.issues && r.issues.includes("not_audited")) applied.notAudited++;
@@ -731,8 +836,17 @@ function applyAtomicityDecisions(inventory, reviews, { log = () => {} } = {}) {
         applied.kept++;
         if (r.issues && r.issues.length) point.atomicityAudit = meta;
       }
+      const mergedFrom = mergedPending.get(p.id);
+      if (mergedFrom && mergedFrom.length) {
+        point.atomicityAudit = { ...(point.atomicityAudit || meta), mergedFrom };
+      }
       idMap.set(p.id, { idx: points.push(point) - 1 });
     }
+  }
+  // merge 成员的旧 id 重定向到幸存点
+  for (const [memberId, survivorId] of mergeOf) {
+    const s = idMap.get(survivorId);
+    if (s) idMap.set(memberId, { idx: s.idx });
   }
 
   // 重编顺序 ID + 关系重定向
@@ -759,7 +873,7 @@ function applyAtomicityDecisions(inventory, reviews, { log = () => {} } = {}) {
   }
   for (const rel of relations) pushRel(rel._srcIdx, rel._tgtIdx, rel);
 
-  log(`  审计应用：rewrite ${applied.rewritten} · split ${applied.splitParents}→${applied.newChildren} 子点 · needs_review ${applied.needsReview} · 关系重定向 ${applied.relationsRemapped}`);
+  log(`  审计应用：rewrite ${applied.rewritten} · split ${applied.splitParents}→${applied.newChildren} 子点 · merge ${applied.mergedMembers} 点并入幸存点 · needs_review ${applied.needsReview} · 关系重定向 ${applied.relationsRemapped}`);
   return {
     inventory: { overview: inventory.overview, points, relations: outRelations, dropped: [...(inventory.dropped || [])] },
     applied,
@@ -767,7 +881,7 @@ function applyAtomicityDecisions(inventory, reviews, { log = () => {} } = {}) {
 }
 
 /**
- * 对单个 chunk 的清单执行 Stage 1B 原子性审计（独立调用，重读全文）。
+ * 对单个 chunk 的清单执行 Stage 1B 聚焦审计（独立调用，重读全文）。
  * @returns {Promise<{reviews, tallies, prompt}>}
  */
 async function auditAtomicityForChunk({ chunk, inventory, settings, model, callModel = chatCompletion, tokens, log = () => {}, stop = { stopped: false }, signal, jsonMode = false }) {
@@ -796,7 +910,7 @@ async function auditAtomicityForChunk({ chunk, inventory, settings, model, callM
       const out = await callModel(
         { ...model, maxTokens: stageMaxTokens(model, points.length * 90), jsonMode: jsonMode === true },
         prompt,
-        { timeoutMs, retries, signal, tokens, stage: `原子性审计(块${chunk.index})` }
+        { timeoutMs, retries, signal, tokens, stage: `聚焦审计(块${chunk.index})` }
       );
       const raw = String(out || "");
       const parsed = extractJsonFromLLMOutput(raw);
@@ -807,8 +921,8 @@ async function auditAtomicityForChunk({ chunk, inventory, settings, model, callM
     } catch (e) {
       if (stop.stopped) throw e;
       lastErr = e;
-      if (attempt < 2) log(`  块 ${chunk.index} 原子性审计失败，阶段内重试：${e.message}`);
-      else log(`  块 ${chunk.index} 原子性审计重试后仍失败：${e.message}`);
+      if (attempt < 2) log(`  块 ${chunk.index} 聚焦审计失败，阶段内重试：${e.message}`);
+      else log(`  块 ${chunk.index} 聚焦审计重试后仍失败：${e.message}`);
       await sleep(3000);
     }
   }
@@ -881,15 +995,16 @@ function underDeliveryThreshold(quota) {
 function buildUnderDeliverySupplement({ quota, got, charLen }) {
   return `
 
-## Supplementary Granularity Directive (under-delivery retry)
+## Supplementary Focus Re-scan Directive (under-delivery retry)
 
-The previous extraction of this ${Number(charLen) || "?"}-character chunk returned only ${Number(got) || 0} knowledge point(s), far below the target of approximately ${Number(quota) || "?"}.
+The previous extraction of this ${Number(charLen) || "?"}-character chunk returned only ${Number(got) || 0} knowledge point(s), far below the scale reference of approximately ${Number(quota) || "?"}, which suggests that MAJOR SCIENTIFIC FOCUSES may have been missed.
 
-Re-extract the FULL inventory, applying the Atomicity and Independent Examinability rules at full rigor:
+Re-extract the FULL inventory, re-scanning the chunk at the focus level:
 
-- Identify every independently examinable scientific claim in the text (each distinct formula or equation that can stand alone as an examinable claim, each definition, assumption, boundary condition, approximation, empirical value, and stated limitation).
-- Give EACH independently examinable claim its OWN knowledge point.
-- Keep one coherent mechanism, derivation chain, or model description together when its steps are inseparable; do not fragment complete mechanisms into trivial pieces.
+- Re-examine each section and paragraph for MAJOR SCIENTIFIC FOCUSES that were overlooked: distinct physical processes or mechanisms, distinct models or conceptual frameworks, separate observational or analytical methods with their own scientific purpose, and major empirical findings that are themselves the focus of discussion.
+- Add one knowledge point for each genuinely distinct major focus that was missed.
+- Do NOT split integrated focuses into detail-level pieces: do not create separate points for individual equations, coefficients, parameter values, numerical examples, instrument specifications, or derivation steps that merely support a broader focus.
+- Do NOT increase the count by re-listing details already covered by an existing focus point.
 - Keep every point self-contained: name the symbols and variables it uses.
 - Still follow the original output format and validation rules exactly.`;
 }

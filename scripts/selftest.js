@@ -746,8 +746,8 @@ async function knowledgeTests() {
 
   console.log("== 知识提取：提示词构造与版本 ==");
   const prompt = knowledge.buildKnowledgePrompt({ text: "CHUNK_TEXT_HERE", quota: 3 });
-  check("提示词：{{number}}/{{text}} 注入（占位符不残留）", prompt.includes("approximately 3.") && prompt.includes("## Text to Analyze:\nCHUNK_TEXT_HERE") && !prompt.includes("{{number}}") && !prompt.includes("{{text}}"));
-  check("提示词：迁移自 chunks-q-factual 的 10 个必备区块齐全", ["Chunk Overview", "Knowledge Point Extraction", "Knowledge Point Granularity", "Scientific Meaning Preservation", "Scientific Value Assessment", "Knowledge Relationships", "Extraction Quota", "Output Format", "Output Validation", "Generalizability"].every((s) => KNOWLEDGE_ANALYSIS_SNIPPETS(s, prompt)));
+  check("提示词：{{number}}/{{text}} 注入（占位符不残留）", prompt.includes("The value 3 is a LOOSE SCALE REFERENCE") && prompt.includes("## Text to Analyze:\nCHUNK_TEXT_HERE") && !prompt.includes("{{number}}") && !prompt.includes("{{text}}"));
+  check("提示词：必备区块齐全（聚焦导向 v3）", ["Chunk Overview", "Knowledge Point Extraction", "Focus-Level Granularity", "Detail-Selection Hierarchy", "Quantitative and Mathematical Information", "Focus-First Extraction Process", "Proposition Writing Requirements", "Scientific Meaning Preservation", "Scientific Value Assessment", "Knowledge Relationships", "Extraction Quota", "Output Format", "Output Validation", "Generalizability"].every((s) => KNOWLEDGE_ANALYSIS_SNIPPETS(s, prompt)));
   check("提示词：知识字段保留（id/proposition/类型/显著性/普适性/定量/独立价值/证据/锚点）", ["knowledge_type", "scientific_significance", "generalizability", "quantitative_status", "independent_value", "source_evidence", "key_entities", "key_variables", "key_processes"].every((f) => prompt.includes(f)));
   check("提示词：设置覆盖生效且哈希随之变化", knowledge.promptHash("AAA") !== knowledge.promptHash("BBB") && knowledge.effectiveKnowledgePrompt(knSettings({ prompt: "OVERRIDE-PROMPT" })) === "OVERRIDE-PROMPT" && knowledge.effectiveKnowledgePrompt(knSettings()) === knowledge.KNOWLEDGE_ANALYSIS_PROMPT_EN);
 
@@ -823,7 +823,7 @@ async function knowledgeTests() {
   const udLogs = [];
   const udRes = await knowledge.extractKnowledgeForChunk({ chunk: MATH_CHUNK, settings: knSettings({ retries: 0 }), callModel: udMock, log: (m) => udLogs.push(m) });
   check("低产重试：1 点（完整 JSON）→ 追加细化指令重试，重试后达标", udCalls === 2 && udRes.underDelivered === false && udRes.inventory.points.length === 2, { udCalls, under: udRes.underDelivered });
-  check("低产重试：重试提示词含补充指令（Supplementary Granularity Directive）", udLogs.some((m) => m.includes("交付不足")) && udRes.prompt.includes("Supplementary Granularity Directive"));
+  check("低产重试：重试提示词含补充指令（Supplementary Focus Re-scan Directive）", udLogs.some((m) => m.includes("交付不足")) && udRes.prompt.includes("Supplementary Focus Re-scan Directive"));
   let svCalls = 0;
   const svMock = async (cfg, prompt) => {
     svCalls++;
@@ -839,7 +839,7 @@ async function knowledgeTests() {
   const okRes = await knowledge.extractKnowledgeForChunk({ chunk: KN_CHUNK, settings: knSettings({ retries: 0 }), callModel: async () => KN_VALID_INVENTORY, log: () => {} });
   check("正常路径：点数达标 → 单次调用、无标记（不打扰既有行为）", okRes.underDelivered === false && okRes.salvaged === false);
 
-  console.log("== 知识提取：Stage 1B 原子性审计（预警信号 / 校验 / 应用 / 失败保护） ==");
+  console.log("== 知识提取：Stage 1B 聚焦审计（预警信号 / 校验 / 应用 / 失败保护） ==");
   check("预警信号：长命题/多分句/多句只标记不拆分", (() => {
     const w1 = knowledge.atomicityWarningsOf({ proposition: "x".repeat(800) });
     const w2 = knowledge.atomicityWarningsOf({ proposition: "A; B; C" });
@@ -875,6 +875,41 @@ async function knowledgeTests() {
   const ap = appRes.inventory.points;
   check("审计应用：split 父点 → 2 子点（顺序 ID 重编 K1..K3，子点带 parent 溯源）", ap.length === 3 && ap[0].id === "K1" && ap[1].id === "K2" && ap[2].id === "K3" && ap[0].atomicityAudit.parentId === "K1" && ap[0].knowledgeType === "quantitative_relationship" && ap[2].atomicityAudit.originalProposition.includes("Field studies report"));
   check("审计应用：关系重定向（父点 → 首子点）+ suggested_relations 落地 + 不悬空", appRes.inventory.relations.length === 2 && appRes.inventory.relations.every((r) => ["K1", "K2", "K3"].includes(r.source) && ["K1", "K2", "K3"].includes(r.target)));
+  // merge 决策：校验（目标无效/目标自身 merge → 回退 keep）+ 应用（并入幸存点、关系重定向、溯源）
+  const normMerge = knowledge.normalizeAtomicityReviews({
+    focus_reviews: [
+      { node_id: "K1", decision: "keep", reason: "distinct focus" },
+      { node_id: "K2", decision: "keep", reason: "survivor" },
+      { node_id: "K3", decision: "merge", merge_into: "K2", reason: "fragment of K2" },
+      { node_id: "K4", decision: "merge", merge_into: "K4", reason: "self target" },
+      { node_id: "K5", decision: "merge", merge_into: "K6", reason: "chain a" },
+      { node_id: "K6", decision: "merge", merge_into: "K5", reason: "chain b" },
+    ],
+  }, ["K1", "K2", "K3", "K4", "K5", "K6"], { log: () => {}, text: KN_CHUNK.content });
+  const nm = Object.fromEntries(normMerge.reviews.map((r) => [r.node_id, r]));
+  check("审计校验(merge)：合法并入保留；自指/链式/未知目标 → 回退 keep 并记录问题",
+    nm.K3.decision === "merge" && nm.K3.mergeInto === "K2" &&
+    nm.K4.decision === "keep" && nm.K4.issues.includes("merge_target_invalid") &&
+    ((nm.K5.decision === "keep" && nm.K5.issues.includes("merge_target_merges") && nm.K6.decision === "merge" && nm.K6.mergeInto === "K5") ||
+     (nm.K6.decision === "keep" && nm.K6.issues.includes("merge_target_merges") && nm.K5.decision === "merge" && nm.K5.mergeInto === "K6")));
+  const mergeInv = knowledge.normalizeInventory({ chunk_overview: { main_purpose: "p", scope: "s", main_topics: ["t"] }, knowledge_inventory: [
+    { id: "K1", proposition: "A mechanism claim about flux.", knowledge_type: "mechanism", scientific_significance: "high", generalizability: "general", quantitative_status: "qualitative", independent_value: true, source_evidence: ["proportional to the product"], key_entities: ["ocean"], key_variables: ["k"], key_processes: ["exchange"] },
+    { id: "K2", proposition: "An empirical range claim.", knowledge_type: "empirical_finding", scientific_significance: "medium", generalizability: "typical_empirical", quantitative_status: "quantitative", independent_value: true, source_evidence: ["field studies report"], key_entities: [], key_variables: [], key_processes: [] },
+    { id: "K3", proposition: "A supporting detail claim.", knowledge_type: "fact", scientific_significance: "low", generalizability: "incidental", quantitative_status: "not_applicable", independent_value: false, source_evidence: ["detail evidence"], key_entities: [], key_variables: [], key_processes: [] },
+  ], knowledge_relations: [] }, { log: () => {}, text: "proportional to the product field studies report detail evidence" });
+  const appMerge = knowledge.applyAtomicityDecisions(
+    { overview: mergeInv.overview, points: mergeInv.points, relations: [{ source: "K1", target: "K2", relationship: "r1", relationType: "dependency", direction: "A_TO_B", evidence: ["proportional to the product"] }] },
+    [
+      { node_id: "K1", decision: "keep", reason: "", issues: [] },
+      { node_id: "K2", decision: "keep", reason: "", issues: [] },
+      { node_id: "K3", decision: "merge", mergeInto: "K2", reason: "detail of K2", issues: ["fragmented_focus"] },
+    ], { log: () => {} });
+  const amp = appMerge.inventory.points;
+  check("审计应用(merge)：成员点并入幸存点（不单独保留）、幸存点带 mergedFrom 溯源、ID 重编、关系重定向",
+    amp.length === 2 && amp[0].id === "K1" && amp[1].id === "K2" &&
+    (amp[1].atomicityAudit.mergedFrom || []).some((m) => m.id === "K3") &&
+    appMerge.inventory.relations.length === 1 && appMerge.inventory.relations[0].target === "K2" &&
+    appMerge.applied.mergedMembers === 1);
   // 端到端：atomicityAudit 开启 → 每块多 1 次审计调用；审计缓存可复用；失败保留原清单
   const atomChunk = { ...KN_CHUNK, index: 21 };
   const atomDir = fs.mkdtempSync(path.join(os.tmpdir(), "mdcf-kn-atom-"));
@@ -883,7 +918,7 @@ async function knowledgeTests() {
   let atomStage1 = 0, atomStageB = 0, atomStage2 = 0;
   const atomMock = async (cfg, prompt, opts) => {
     recAtomUsage(opts.tokens, opts.stage, { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }, "stop");
-    if (String(prompt).includes("Atomicity Audit")) {
+    if (String(prompt).includes("Focus Audit")) {
       atomStageB++;
       return JSON.stringify({ atomicity_reviews: [
         { node_id: "K1", decision: "split", reason: "merged mechanism and empirical range", issues: ["multiple_primary_objectives"], split_propositions: [
@@ -911,7 +946,7 @@ async function knowledgeTests() {
   let atomFailB = 0;
   const atomFailMock = async (cfg, prompt, opts) => {
     recAtomUsage(opts.tokens, opts.stage, { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }, "stop");
-    if (String(prompt).includes("Atomicity Audit")) { atomFailB++; throw new Error("audit model down"); }
+    if (String(prompt).includes("Focus Audit")) { atomFailB++; throw new Error("audit model down"); }
     if (String(prompt).includes("Questionability Assessment")) return JSON.stringify({ assessments: [{ node_id: "K1", disposition: "eligible", reason: "r" }] });
     return KN_VALID_INVENTORY;
   };
