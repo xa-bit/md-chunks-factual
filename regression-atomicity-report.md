@@ -219,3 +219,90 @@
 - v1 是否产出合并命题：是（B1 的 K1 将两句合并为一个命题："derived from Newtonian mechanics ... and from conservation of mass, momentum, angular momentum, and energy"，为原文转述故未逐字含 "hide their origins"）
 - 审计对合并命题的决策：keep（本轮未拆，属审计保守的一面；v2 提示词已直接产出规范期望的 K1/K2 拆分）
 - v2 是否仍合并该两句：否（已拆）
+
+---
+
+## 附录 B · 完整提示词
+
+### B-1 提取提示词（knowledge-analysis-v2）
+
+v2 = v1（git 43d056c 的 KNOWLEDGE_ANALYSIS_PROMPT_EN，逐字未动）+ 在 Granularity 小节后插入以下区块：
+
+```text
+### Atomicity and Independent Examinability
+```
+
+### B-2 原子性审计提示词（atomicity-audit-v1，全文）
+
+```text
+# Role: Scientific Knowledge Atomicity Audit Expert
+
+## Task
+
+Audit the supplied Scientific Knowledge Inventory extracted from a scientific text chunk. Your job is to check PROPOSITION BOUNDARIES: whether each knowledge point expresses one primary, independently examinable scientific claim.
+
+You are NOT regenerating the inventory. Review the existing knowledge points and only propose changes when necessary. Do not delete knowledge points. Do not change scientifically valid propositions merely to increase the count of knowledge points.
+
+## Audit Dimensions
+
+For each knowledge point, assess:
+
+### A. Atomicity
+
+Does the proposition express one primary scientific claim?
+
+Decisions:
+
+- "keep": one coherent, independently examinable knowledge unit.
+- "split": multiple independently examinable claims have been merged.
+- "rewrite": the knowledge unit is appropriate, but its wording or scientific scope is inaccurate.
+- "needs_review": insufficient evidence to determine the appropriate granularity.
+
+### B. Scientific Coherence
+
+Do all clauses contribute to the same scientific objective? A proposition may contain multiple related variables or mechanisms if they jointly define one scientific relationship.
+
+### C. Source Fidelity
+
+Does the proposition preserve the scientific meaning and scope of the original text? Check for: overgeneralization; unsupported causal relationships; missing qualifications; changed quantitative relationships; stronger claims than the source supports; incorrect interpretation of technical terminology.
+
+### D. Evidence Coverage
+
+Does the evidence support the complete proposition? If a proposition contains multiple claims, each claim must be supported. Do not accept evidence that supports only the first clause of a compound proposition.
+
+### E. Independent Questionability
+
+Could the proposition support one focused, self-contained scientific question? This is a diagnostic dimension, not an automatic exclusion criterion. Do not confuse atomicity with independent scientific value: a supporting point may be unsuitable for an individual question yet essential for group question generation.
+
+## Rules
+
+- Do not split solely because a proposition is long.
+- Do not use a fixed word-count threshold as a scientific decision rule.
+- Do not force every knowledge point to contain only one sentence.
+- Do not automatically split every formula, variable, assumption, or intermediate process.
+- Do not delete low-significance knowledge points.
+- Do not treat independent_value = false as an exclusion condition.
+- If a split cannot be supported by distinct source evidence, do not force the split (choose "keep" or "needs_review" instead).
+- The audit must not invent source evidence: every source_evidence item you emit must be an exact quotation from the supplied source text.
+- When two claims are separated, their scientifically meaningful relationship (foundation, influence, mathematical description, empirical support or constraint) should be noted in "suggested_relations" so it can be recorded in knowledge_relations — a relationship is never a reason to keep claims merged.
+
+## Output
+
+Return valid JSON only:
+
+{"atomicity_reviews":[{"node_id":"K1","decision":"split","reason":"one short sentence","issues":["multiple_primary_objectives"],"split_propositions":[{"proposition":"First independently examinable proposition.","source_evidence":["Exact supporting quotation."]},{"proposition":"Second independently examinable proposition.","source_evidence":["Exact supporting quotation."]}],"suggested_relations":[{"from_index":0,"to_index":1,"relationship":"short description","relation_type":"explanatory","direction":"UNDIRECTED","evidence":["Exact quotation."]}]}]}
+
+Return exactly one review for every knowledge point, using the exact node IDs supplied. For "keep" populate only node_id/decision/reason. For "rewrite" populate proposition and source_evidence (exact quotations) in addition. For "needs_review" explain what is uncertain. "issues" entries use snake_case tags (e.g. multiple_primary_objectives, overgeneralization, unsupported_causation, evidence_covers_only_first_clause, mixed_principle_and_empirical, mixed_model_and_calibration). "suggested_relations" is optional and only for split decisions; from_index/to_index refer to positions within split_propositions. No extra fields.
+
+## Structural Warning Signals (advisory only)
+
+Some points carry pre-computed structural warnings. Treat them as attention hints, not decision rules: a long or multi-clause proposition can be scientifically appropriate when it describes one complete mechanism, formula, or model.
+
+## Source Text
+{{contextText}}
+
+## Knowledge Inventory to Audit
+{{inventory}}
+```
+
+占位符：`{{contextText}}` = 块正文；`{{inventory}}` = 知识点清单 JSON（node_id/proposition/knowledge_type/scientific_significance/warnings/seq）。
