@@ -23,6 +23,10 @@ const { loadChunksFile } = require("./review");
 const { processInParallel, nowIso } = require("./util");
 const { preflightModel, newTokenStats } = require("./llm");
 const {
+  CHUNK_KNOWLEDGE_PROMPT_VERSION,
+  extractChunkKnowledgeForChunk,
+} = require("./chunk-knowledge");
+const {
   KNOWLEDGE_PROMPT_VERSION,
   INDIVIDUAL_ASSESSMENT_PROMPT_VERSION,
   ATOMICITY_AUDIT_VERSION,
@@ -856,6 +860,223 @@ function loadKnowledgeFile(file) {
   return null;
 }
 
+// ---------------------------------------------------------------------------
+// Chunk 整体知识点提取（每块一个整体陈述；服务下游跨块配对预判）
+// 布局与知识清单一致：<saveDir>/<stem>-chunk-knowledge.jsonl（最终）+
+// <saveDir>/<stem>-chunk-knowledge/（过程量：逐块缓存 / manifest / stats / audit）
+// ---------------------------------------------------------------------------
+
+/** 保存目录 → { final, partsDir }（与 knowledgePaths 同约定，后缀不同） */
+function chunkKnowledgePaths(saveDir, stem) {
+  return {
+    final: path.join(saveDir, `${stem}-chunk-knowledge.jsonl`),
+    partsDir: path.join(saveDir, `${stem}-chunk-knowledge`),
+  };
+}
+
+/** 读取最终块整体知识点清单（浏览/合并用）：缺失或结构不符返回 null */
+function loadChunkKnowledgeFile(file) {
+  try {
+    const rows = fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    if (Array.isArray(rows) && rows.length && rows.every((r) => r && typeof r.holisticKnowledgePoint === "string")) return rows;
+  } catch {
+    /* 不存在或损坏 */
+  }
+  return null;
+}
+
+/** 块整体知识点行（下游契约）：一块一行，含教材/编号/章节/整体陈述/关键概念 */
+function buildChunkKnowledgeRow({ chunk, stem, documentTitle, status, result, error, cached, contentHash }) {
+  const sections = sectionsOf(chunk);
+  const row = {
+    schemaVersion: 1,
+    documentId: stem,
+    textbook: documentTitle || chunk.documentTitle || stem,
+    chunkIndex: chunk.index,
+    chunkId: `chunk-${String(chunk.index).padStart(3, "0")}`,
+    sections,
+    charLen: String(chunk.content || "").length,
+    contentHash,
+    extractionStatus: status,
+    cached: !!cached,
+  };
+  if (status === "success") {
+    row.holisticKnowledgePoint = result.holisticKnowledgePoint;
+    row.keyConcepts = result.keyConcepts;
+    row.chunkKind = result.chunkKind;
+  } else {
+    row.holisticKnowledgePoint = "";
+    row.keyConcepts = [];
+    row.chunkKind = null;
+    if (status === "failed" && error) row.extractionError = String(error).slice(0, 400);
+  }
+  return row;
+}
+
+/**
+ * 对一组最终 chunk 行执行块整体知识点提取并落盘（缓存断点续跑；失败行重跑覆盖）。
+ * 模型/并发/缓存等配置复用 taskConfig.knowledgeExtraction（同一模型槽位）。
+ */
+async function runChunkKnowledgeForChunks({ chunks, stem, saveDir, settings, documentTitle, log = () => {}, stop = { stopped: false }, signal, callModel, preflight = preflightModel, force = false, onProgress = null }) {
+  const startedAt = nowIso();
+  const started = Date.now();
+  const ctx = resolveExtractionContext(settings); // 模型槽位/并发/缓存/jsonMode 复用知识提取配置
+  const ckPromptHash = promptHash(require("./chunk-knowledge").CHUNK_KNOWLEDGE_PROMPT_EN);
+  const paths = chunkKnowledgePaths(saveDir, stem);
+  fs.mkdirSync(paths.partsDir, { recursive: true });
+
+  const probe = await preflight(ctx.model, { signal });
+  if (!probe.ok) throw new Error(`模型服务预检失败（${probe.detail}）。请检查模型配置后重试`);
+  log(`模型服务预检通过（${probe.detail}）`);
+  log(`块整体知识点：${(chunks || []).filter((c) => String(c.content || "").trim() && !c.skipGen).length} 块待提取（模型 ${ctx.modelId}；提示词 ${CHUNK_KNOWLEDGE_PROMPT_VERSION} #${ckPromptHash}）`);
+
+  const cacheHits = { n: 0 };
+  const chunkCacheKey = (cHash) => md5([PARTS_CACHE_VERSION, "chunk-knowledge", cHash, ckPromptHash, ctx.modelId, ctx.model.temperature].join("|"));
+  const tryCache = (chunk) => {
+    if (stop.stopped || force || !ctx.cfg.cache) return null;
+    const body = String(chunk.content || "").trim();
+    const cHash = contentHashOf(body);
+    const cacheKey = chunkCacheKey(cHash);
+    const file = path.join(paths.partsDir, `chunk-knowledge-${chunk.index}-${String(cHash).slice(0, 8)}.json`);
+    let data;
+    try {
+      data = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch {
+      return null;
+    }
+    if (!data || data.chunkIndex !== chunk.index || data.cacheKey !== cacheKey || typeof data.holisticKnowledgePoint !== "string" || !data.holisticKnowledgePoint) return null;
+    cacheHits.n++;
+    log(`  块 ${chunk.index} 命中整体知识点缓存，跳过提取`);
+    return { chunk, contentHash: cHash, result: { holisticKnowledgePoint: data.holisticKnowledgePoint, keyConcepts: data.keyConcepts || [], chunkKind: data.chunkKind || "exposition" }, cached: true, tokens: null, ms: null };
+  };
+
+  const todo = [];
+  const preRows = new Map();
+  for (const chunk of chunks || []) {
+    const body = String(chunk.content || "").trim();
+    if (!body || chunk.skipGen) {
+      preRows.set(chunk.index, buildChunkKnowledgeRow({ chunk, stem, documentTitle, status: "skipped", contentHash: contentHashOf(body) }));
+      continue;
+    }
+    todo.push(chunk);
+  }
+
+  const results = [];
+  const pendingChunks = [];
+  for (const chunk of todo) {
+    const hit = tryCache(chunk);
+    if (hit) results.push(hit);
+    else pendingChunks.push(chunk);
+  }
+  if (todo.length > 0 && pendingChunks.length === 0) log(`全部 ${todo.length} 块命中缓存，0 次提取调用`);
+
+  const moreResults = await processInParallel(
+    pendingChunks,
+    async (chunk) => {
+      if (stop.stopped) return { chunk, stopped: true };
+      const chunkTokens = newTokenStats();
+      const chunkStarted = Date.now();
+      const body = String(chunk.content || "").trim();
+      const cHash = contentHashOf(body);
+      const cacheKey = chunkCacheKey(cHash);
+      const cacheFile = path.join(paths.partsDir, `chunk-knowledge-${chunk.index}-${String(cHash).slice(0, 8)}.json`);
+      try {
+        const { result } = await extractChunkKnowledgeForChunk({ chunk, settings, model: ctx.model, callModel, tokens: chunkTokens, log, stop, signal });
+        if (ctx.cfg.cache) {
+          writeKnowledgeCache(cacheFile, { chunkIndex: chunk.index, cacheKey, contentHash: cHash, promptVersion: CHUNK_KNOWLEDGE_PROMPT_VERSION, savedAt: nowIso(), holisticKnowledgePoint: result.holisticKnowledgePoint, keyConcepts: result.keyConcepts, chunkKind: result.chunkKind });
+        }
+        return { chunk, contentHash: cHash, result, cached: false, tokens: chunkTokens, ms: Date.now() - chunkStarted };
+      } catch (e) {
+        if (stop.stopped) return { chunk, stopped: true };
+        log(`  块 ${chunk.index} 整体知识点提取失败：${e.message}`);
+        return { chunk, contentHash: cHash, error: e, tokens: chunkTokens, ms: Date.now() - chunkStarted };
+      }
+    },
+    ctx.cfg.concurrency,
+    typeof onProgress === "function" ? (done, total) => onProgress(cacheHits.n + done, todo.length || total) : undefined
+  );
+  results.push(...moreResults);
+
+  const rows = [...preRows.values()];
+  const auditEntries = [];
+  const statsList = [];
+  const counts = { success: 0, failed: 0, skipped: preRows.size };
+  for (const r of results) {
+    if (r.stopped) throw new Error("已停止：整体知识点提取已取消（已完成块的缓存已保留，重跑可续）");
+    if (r.error) {
+      counts.failed++;
+      auditEntries.push({ chunkIndex: r.chunk.index, charLen: r.chunk.charLen ?? 0, status: "failed", error: r.error.message, cached: false, at: nowIso() });
+      rows.push(buildChunkKnowledgeRow({ chunk: r.chunk, stem, documentTitle, status: "failed", error: r.error.message, contentHash: r.contentHash }));
+      if (r.tokens && r.tokens.calls) statsList.push(r.tokens);
+      continue;
+    }
+    counts.success++;
+    auditEntries.push({ chunkIndex: r.chunk.index, charLen: r.chunk.charLen ?? 0, status: "success", kind: r.result.chunkKind, concepts: r.result.keyConcepts.length, cached: !!r.cached, statement: r.result.holisticKnowledgePoint, ms: r.ms, at: nowIso() });
+    rows.push(buildChunkKnowledgeRow({ chunk: r.chunk, stem, documentTitle, status: "success", result: r.result, cached: r.cached, contentHash: r.contentHash }));
+    if (r.tokens && r.tokens.calls) statsList.push(r.tokens);
+  }
+  auditEntries.sort((a, b) => a.chunkIndex - b.chunkIndex);
+  rows.sort((a, b) => a.chunkIndex - b.chunkIndex);
+
+  // 合并既有最终清单：部分块重跑时保留其余块的既有结果（本次结果按 chunkIndex 覆盖）
+  let merged = rows;
+  const existingRows = loadChunkKnowledgeFile(paths.final);
+  if (existingRows && existingRows.length) {
+    const map = new Map(existingRows.map((x) => [x.chunkIndex, x]));
+    for (const row of rows) map.set(row.chunkIndex, row);
+    merged = [...map.values()].sort((a, b) => a.chunkIndex - b.chunkIndex);
+  }
+  fs.writeFileSync(paths.final, merged.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+
+  // 过程量：manifest / stats / audit
+  const durationSec = Math.round((Date.now() - started) / 1000);
+  const tokens = mergeTokenStats(statsList);
+  const stats = { success: counts.success, failed: counts.failed, skipped: counts.skipped, cacheHits: cacheHits.n, totalChunks: (chunks || []).length, tokens };
+  fs.writeFileSync(path.join(paths.partsDir, "extraction-stats.json"), JSON.stringify({ ...stats, byChunkKind: auditEntries.reduce((m, a) => { if (a.kind) m[a.kind] = (m[a.kind] || 0) + 1; return m; }, {}) }, null, 2), "utf8");
+  fs.writeFileSync(path.join(paths.partsDir, "manifest.json"), JSON.stringify({
+    tool: "md-chunks-factual",
+    kind: "chunk-knowledge-extraction",
+    schemaVersion: 1,
+    documentId: stem,
+    textbook: documentTitle || stem,
+    createdAt: startedAt,
+    durationSec,
+    chunkCount: (chunks || []).length,
+    inputChunks: path.basename(paths.final).replace("-chunk-knowledge.jsonl", "") + "-chunks.jsonl",
+    model: { key: ctx.cfg.modelKey, modelId: ctx.modelId },
+    prompt: { version: CHUNK_KNOWLEDGE_PROMPT_VERSION, hash: ckPromptHash },
+    extraction: counts,
+    outputs: { final: path.basename(paths.final), partsDir: path.basename(paths.partsDir), stats: "extraction-stats.json", audit: "extraction-audit.md" },
+  }, null, 2), "utf8");
+  const auditLines = [
+    `# Chunk 整体知识点提取（${stem}）`, "",
+    `- 模型：${ctx.modelId} · 提示词 ${CHUNK_KNOWLEDGE_PROMPT_VERSION} #${ckPromptHash} · 并发 ${ctx.cfg.concurrency} · 缓存 ${ctx.cfg.cache ? "on" : "off"}`,
+    `- 结果：成功 ${counts.success} / 失败 ${counts.failed} / 跳过 ${counts.skipped} · 缓存命中 ${cacheHits.n} · 耗时 ${durationSec}s`, "",
+    "| chunk | chars | kind | 概念 | cached | 整体知识点 |", "|---|---|---|---|---|---|",
+  ];
+  for (const a of auditEntries) {
+    const stmt = a.status === "success" ? String(a.statement).replace(/\|/g, "/").slice(0, 120) : `✗ ${a.error || ""}`.slice(0, 120);
+    auditLines.push(`| ${a.chunkIndex} | ${a.charLen} | ${a.kind || "-"} | ${a.concepts ?? "-"} | ${a.cached ? "✔" : ""} | ${stmt} |`);
+  }
+  fs.writeFileSync(path.join(paths.partsDir, "extraction-audit.md"), auditLines.join("\n") + "\n", "utf8");
+
+  log(`整体知识点完成：成功 ${counts.success}/${(chunks || []).length}（失败 ${counts.failed}）· 缓存命中 ${cacheHits.n} · 耗时 ${durationSec}s`);
+  log(`已写出：${path.basename(paths.final)} → ${saveDir}（过程量 → ${path.basename(paths.partsDir)}/）`);
+  return { rows: merged, paths, stats, auditEntries, manifest: JSON.parse(fs.readFileSync(path.join(paths.partsDir, "manifest.json"), "utf8")) };
+}
+
+/** 文档级入口：读分块产物 → 逐块整体知识点（保存目录默认与知识清单同约定） */
+async function runChunkKnowledgeForDocument({ chunksPath, saveDir, settings, stem: stemOverride, documentTitle: titleOverride, log = () => {}, stop = { stopped: false }, signal, callModel, preflight, force = false, onProgress = null }) {
+  if (!fs.existsSync(chunksPath)) throw new Error(`分块文件不存在: ${chunksPath}`);
+  const rows = loadChunksFile(chunksPath);
+  if (!rows || !rows.length) throw new Error(`无法读取分块文件：${chunksPath}`);
+  const stem = stemOverride || path.basename(chunksPath).replace(/-chunks\.jsonl$/i, "").replace(/\.jsonl$/i, "");
+  const documentTitle = titleOverride || rows[0]?.documentTitle || stem;
+  const effSaveDir = saveDir || resolveKnowledgeSaveDir(path.dirname(chunksPath), stem);
+  const out = await runChunkKnowledgeForChunks({ chunks: rows, stem, saveDir: effSaveDir, settings, documentTitle, log, stop, signal, callModel, preflight, force, onProgress });
+  return { ...out, stem };
+}
+
 module.exports = {
   PARTS_CACHE_VERSION,
   KNOWLEDGE_SCHEMA_VERSION,
@@ -871,6 +1092,10 @@ module.exports = {
   runKnowledgeForChunks,
   runKnowledgeForDocument,
   loadKnowledgeFile,
+  chunkKnowledgePaths,
+  loadChunkKnowledgeFile,
+  runChunkKnowledgeForChunks,
+  runChunkKnowledgeForDocument,
   buildStats,
   buildKnowledgePointsMarkdown,
 };

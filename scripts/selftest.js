@@ -674,6 +674,7 @@ async function structuralTests() {
 // ---------------------------------------------------------------------------
 const knowledge = require("../server/knowledge");
 const kpipe = require("../server/knowledge-pipeline");
+const ck = require("../server/chunk-knowledge");
 
 const KN_VALID_INVENTORY = JSON.stringify({
   chunk_overview: { main_purpose: "Explain air-sea CO2 flux.", scope: "air-sea interface", main_topics: ["CO2 flux", "transfer velocity"] },
@@ -1193,6 +1194,51 @@ async function knowledgeTests() {
     check("预检：模型服务预检失败 → 明确报错拦住（不逐块失败）", /预检失败/.test(e.message) && /service down/.test(e.message), e.message);
   }
   check("回归：切分核心不受知识模块影响（analyzeDocument 仍零知识依赖）", typeof require("../server/docpipe").analyzeDocument === "function");
+
+  console.log("== 块整体知识点（chunk-knowledge）：提示词 / 规范化 / 提取 / 管线 ==");
+  check("整体知识点提示词：{{text}} 占位 + 三字段输出结构 + v1 版本号", ck.CHUNK_KNOWLEDGE_PROMPT_EN.includes("{{text}}") && ck.CHUNK_KNOWLEDGE_PROMPT_EN.includes("holistic_knowledge_point") && ck.CHUNK_KNOWLEDGE_PROMPT_EN.includes("key_concepts") && ck.CHUNK_KNOWLEDGE_PROMPT_EN.includes("chunk_kind") && ck.CHUNK_KNOWLEDGE_PROMPT_VERSION === "chunk-knowledge-v1");
+  check("规范化：空陈述报错；长陈述截断；概念去重限 8；kind 非法回退 exposition", (() => {
+    let threw = false;
+    try { ck.normalizeChunkKnowledge({ holistic_knowledge_point: "  " }); } catch { threw = true; }
+    const long = ck.normalizeChunkKnowledge({ holistic_knowledge_point: "x".repeat(1200), key_concepts: ["A", "a", "B", "C", "D", "E", "F", "G", "H", "I"], chunk_kind: "nonsense" });
+    return threw && long.holisticKnowledgePoint.length === 900 && long.keyConcepts.length === 8 && long.keyConcepts[0] === "A" && !long.keyConcepts.includes("a") && long.chunkKind === "exposition";
+  })());
+  const CK_OUT = JSON.stringify({ holistic_knowledge_point: "Linear wave theory links wave speed to wavelength and depth.", key_concepts: ["dispersion", "deep-water limit", "shallow-water limit"], chunk_kind: "exposition" });
+  let ckCalls = 0;
+  const ckRes = await ck.extractChunkKnowledgeForChunk({
+    chunk: { ...KN_CHUNK, index: 5 },
+    settings: knSettings({ retries: 0 }),
+    callModel: async () => { ckCalls++; return ckCalls === 1 ? "not json" : CK_OUT; },
+    log: () => {},
+  });
+  check("单块提取：解析失败阶段内重试后成功", ckCalls === 2 && ckRes.result.holisticKnowledgePoint.startsWith("Linear wave theory") && ckRes.result.keyConcepts.length === 3);
+  // 管线 e2e：ok / 空 skip / fail 三块 → 最终清单 + 过程量 + 缓存合并
+  const ckDir = fs.mkdtempSync(path.join(os.tmpdir(), "mdcf-ck-selftest-"));
+  const ckS = knSettings({ retries: 0 });
+  let ckE2eCalls = 0;
+  const ckChunks = [
+    { ...KN_CHUNK, index: 1 },
+    { ...KN_CHUNK, index: 2, content: KN_CHUNK.content + " fail-words-two" },
+    { index: 3, summary: "empty", charLen: 0, content: "", role: "other", skipGen: true, chapterPath: [], sectionPath: [], headings: [], part: null, documentTitle: "Selftest Book of Climate" },
+  ];
+  const ckMock = async (cfg, prompt, opts) => {
+    ckE2eCalls++;
+    recordUsage(opts.tokens, opts.stage, { prompt_tokens: 30, completion_tokens: 10, total_tokens: 40 }, "stop");
+    if (String(prompt).includes("fail-words-two")) throw new Error("mock chunk-2 fail");
+    return CK_OUT;
+  };
+  const ckR1 = await kpipe.runChunkKnowledgeForChunks({ chunks: ckChunks, stem: "ck-doc", saveDir: ckDir, settings: ckS, documentTitle: "Selftest Book of Climate", callModel: ckMock, preflight: knPreflight, force: true });
+  const ckPaths = kpipe.chunkKnowledgePaths(ckDir, "ck-doc");
+  const ckRows1 = kpipe.loadChunkKnowledgeFile(ckPaths.final);
+  check("整体知识点 e2e：成功/失败/跳过 + 最终 jsonl 与过程量落盘", ckR1.stats.success === 1 && ckR1.stats.failed === 1 && ckR1.stats.skipped === 1 && ckRows1.length === 3 && ["manifest.json", "extraction-stats.json", "extraction-audit.md"].every((f) => fs.existsSync(path.join(ckPaths.partsDir, f))));
+  check("整体知识点行契约：教材/编号/章节/整体陈述/关键概念", ckRows1[0].textbook === "Selftest Book of Climate" && ckRows1[0].chunkId === "chunk-001" && ckRows1[0].sections.chapter.includes("3.2") && ckRows1[0].holisticKnowledgePoint.startsWith("Linear wave theory") && ckRows1[0].keyConcepts.length === 3 && ckRows1[0].extractionStatus === "success");
+  check("失败行标记 failed（不写缓存），跳过行无陈述", ckRows1[1].extractionStatus === "failed" && /mock chunk-2 fail/.test(ckRows1[1].extractionError || "") && ckRows1[2].extractionStatus === "skipped" && ckRows1[2].holisticKnowledgePoint === "");
+  // 缓存：成功块命中（0 次调用）；失败块重试修复后合并写保留其他行
+  let ckRerunCalls = 0;
+  const ckR2 = await kpipe.runChunkKnowledgeForChunks({ chunks: ckChunks.filter((c) => c.index !== 3), stem: "ck-doc", saveDir: ckDir, settings: ckS, documentTitle: "Selftest Book of Climate", callModel: async (cfg, prompt, opts) => { ckRerunCalls++; recordUsage(opts.tokens, opts.stage, { prompt_tokens: 30, completion_tokens: 10, total_tokens: 40 }, "stop"); return CK_OUT; }, preflight: knPreflight });
+  const ckRows2 = kpipe.loadChunkKnowledgeFile(ckPaths.final);
+  check("整体知识点缓存：成功块命中零调用，失败块重跑修复（成功 2/2）", ckR2.stats.cacheHits === 1 && ckRerunCalls === 1 && ckRows2.filter((r) => r.extractionStatus === "success").length === 2 && ckRows2.length === 3);
+  fs.rmSync(ckDir, { recursive: true, force: true });
 
   fs.rmSync(knDir, { recursive: true, force: true });
 }
