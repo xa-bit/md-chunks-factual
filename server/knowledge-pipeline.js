@@ -47,6 +47,7 @@ const PARTS_CACHE_VERSION = "knowledge-v1";
 const KNOWLEDGE_SCHEMA_VERSION = 1;
 
 const md5 = (s) => crypto.createHash("md5").update(String(s)).digest("hex");
+const overviewMd = require("./overview-md");
 
 // ---------------------------------------------------------------------------
 // 路径约定
@@ -92,9 +93,6 @@ function cacheKeyFor({ contentHash, promptHash, modelId, knowledgePointLength, t
   return md5([contentHash, promptHash, modelId || "", knowledgePointLength || "", temperature ?? ""].join("|"));
 }
 
-function writeKnowledgeCache(file, payload) {
-  fs.writeFileSync(file, JSON.stringify(payload), "utf8");
-}
 
 /** 读缓存：文件存在、chunkIndex/cacheKey 一致且清单结构合法 → 返回缓存载荷，否则 null */
 function loadKnowledgeCache(file, chunkIndex, cacheKey) {
@@ -111,6 +109,77 @@ function loadKnowledgeCache(file, chunkIndex, cacheKey) {
   } catch {
     return null;
   }
+}
+
+// ---------------------------------------------------------------------------
+// 合并缓存（统一目录约定）：同类型逐块缓存合并为单一 JSONL（<partsDir>/<类型>-cache.jsonl），
+// 每行 = 完整载荷（含 chunkIndex / 缓存键 / 版本，与旧单文件内容一致），按行内缓存键索引。
+// 读取合并文件优先，未命中回退旧版单文件（只读兼容，旧产物无需迁移也能续跑）；
+// 新写入一律进合并文件（tmp + rename 原子替换），不再新增单文件。
+// ---------------------------------------------------------------------------
+
+const MERGED_CACHE_NAMES = {
+  knowledge: "knowledge-cache.jsonl",
+  keep: "keep-cache.jsonl",
+  atomicity: "atomicity-cache.jsonl",
+  chunkKnowledge: "chunk-knowledge-cache.jsonl",
+};
+
+/** 容错读取 JSONL 全部行（坏行跳过；文件不存在返回空数组） */
+function readJsonlRecords(file) {
+  const rows = [];
+  try {
+    for (const line of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
+      const s = line.trim();
+      if (!s) continue;
+      try {
+        rows.push(JSON.parse(s));
+      } catch { /* 坏行跳过 */ }
+    }
+  } catch { /* 文件不存在 */ }
+  return rows;
+}
+
+/**
+ * 合并缓存句柄：get(键) / put(载荷)；put 后整文件原子重写。
+ * keyOf(record) 计算行键——逐块缓存用 `${缓存键}:${chunkIndex}` 复合键：
+ * 同内容不同块号（重复章节）各有独立缓存，避免互相覆盖后反复未命中。
+ */
+function createMergedCache(partsDir, name, keyOf) {
+  const file = path.join(partsDir, name);
+  let map = null;
+  const load = () => {
+    // 文件被外部删除 → 内存索引失效，按空重建
+    if (map && !fs.existsSync(file)) map = null;
+    if (map) return map;
+    map = new Map();
+    for (const rec of readJsonlRecords(file)) {
+      if (rec) {
+        const k = keyOf(rec);
+        if (k != null) map.set(String(k), rec);
+      }
+    }
+    return map;
+  };
+  return {
+    file,
+    get(key) {
+      if (key == null) return null;
+      return load().get(String(key)) || null;
+    },
+    put(record) {
+      const m = load();
+      m.set(String(keyOf(record)), record);
+      try {
+        fs.mkdirSync(partsDir, { recursive: true });
+        const tmp = file + ".tmp";
+        fs.writeFileSync(tmp, [...m.values()].map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+        fs.renameSync(tmp, file);
+      } catch {
+        /* 缓存写失败不影响主流程 */
+      }
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -342,6 +411,10 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
   const paths = knowledgePaths(saveDir, stem, partsDirOverride);
   const pointsMdPath = path.join(saveDir, `${stem}-knowledge.md`); // 人读版知识点清单（只列知识点，按块分组）
   fs.mkdirSync(paths.partsDir, { recursive: true });
+  // 合并缓存句柄（统一目录约定）：knowledge / keep / atomicity 三层各一
+  const knowledgeCacheStore = createMergedCache(paths.partsDir, MERGED_CACHE_NAMES.knowledge, (r) => `${r.cacheKey}:${r.chunkIndex}`);
+  const keepCacheStore = createMergedCache(paths.partsDir, MERGED_CACHE_NAMES.keep, (r) => `${r.keepKey}:${r.chunkIndex}`);
+  const atomicityCacheStore = createMergedCache(paths.partsDir, MERGED_CACHE_NAMES.atomicity, (r) => `${r.atomKey}:${r.chunkIndex}`);
 
   // 模型服务预检（自源项目迁移）：服务未启动/不可达时明确拦住，而不是让正式请求逐块失败
   const probe = await preflight(ctx.model, { signal });
@@ -375,8 +448,13 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
     const body = String(chunk.content || "").trim();
     const cHash = contentHashOf(body);
     const cacheKey = cacheKeyFor({ contentHash: cHash, ...ctx.cacheKeyBase });
-    const cacheFile = path.join(paths.partsDir, knowledgeCacheFileName(chunk.index, cHash));
-    const payload = loadKnowledgeCache(cacheFile, chunk.index, cacheKey);
+    // 合并缓存优先；未命中回退旧版单文件（只读兼容）
+    let payload = knowledgeCacheStore.get(`${cacheKey}:${chunk.index}`);
+    if (payload && payload.chunkIndex !== chunk.index) payload = null;
+    if (!payload) {
+      const cacheFile = path.join(paths.partsDir, knowledgeCacheFileName(chunk.index, cHash));
+      payload = loadKnowledgeCache(cacheFile, chunk.index, cacheKey);
+    }
     if (!payload) return null;
     // 覆盖缺口缓存：缓存清单存在未覆盖实义节且点数偏少（与提取时同一判定）→
     // 视为未命中重新提取（cacheKey 不含覆盖维度，故在此显式拦截，防坏清单长期驻留缓存）
@@ -401,13 +479,18 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
     if (!ctx.cfg.keepAssessment || !inventory || !Array.isArray(inventory.points) || !inventory.points.length) return null;
     const inventorySig = md5(inventory.points.map((p) => `${p.id}:${String(p.proposition || "").slice(0, 120)}`).join("\n"));
     const keepKey = md5([cHash, INDIVIDUAL_ASSESSMENT_PROMPT_VERSION, ctx.cfg.jsonMode ? 1 : 0, inventorySig].join("|"));
-    const keepFile = path.join(paths.partsDir, `keep-${chunk.index}-${String(cHash).slice(0, 8)}-keep-v1.json`);
+    // 合并缓存优先；未命中回退旧版单文件（只读兼容）
     let assessments = null;
-    try {
-      const data = JSON.parse(fs.readFileSync(keepFile, "utf8"));
-      if (data && data.chunkIndex === chunk.index && data.keepKey === keepKey && Array.isArray(data.assessments)) assessments = data.assessments;
-    } catch {
-      /* 无 keep 缓存 */
+    const keptRec = keepCacheStore.get(`${keepKey}:${chunk.index}`);
+    if (keptRec && keptRec.chunkIndex === chunk.index && Array.isArray(keptRec.assessments)) assessments = keptRec.assessments;
+    if (!assessments) {
+      try {
+        const keepFile = path.join(paths.partsDir, `keep-${chunk.index}-${String(cHash).slice(0, 8)}-keep-v1.json`);
+        const data = JSON.parse(fs.readFileSync(keepFile, "utf8"));
+        if (data && data.chunkIndex === chunk.index && data.keepKey === keepKey && Array.isArray(data.assessments)) assessments = data.assessments;
+      } catch {
+        /* 无 keep 缓存 */
+      }
     }
     let ms = null;
     if (!assessments) {
@@ -426,11 +509,7 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
       });
       assessments = res.assessments;
       ms = Date.now() - keepStarted;
-      try {
-        fs.writeFileSync(keepFile, JSON.stringify({ chunkIndex: chunk.index, keepKey, contentHash: cHash, promptVersion: INDIVIDUAL_ASSESSMENT_PROMPT_VERSION, savedAt: nowIso(), assessments }), "utf8");
-      } catch {
-        /* keep 缓存写失败不影响主流程 */
-      }
+      keepCacheStore.put({ chunkIndex: chunk.index, keepKey, contentHash: cHash, promptVersion: INDIVIDUAL_ASSESSMENT_PROMPT_VERSION, savedAt: nowIso(), assessments });
       log(`  块 ${chunk.index} 个体评估完成（${assessments.length} 知识点）`);
     }
     const byNode = new Map(assessments.map((a) => [a.node_id, a]));
@@ -453,13 +532,18 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
     if (!ctx.cfg.atomicityAudit || !inventory || !Array.isArray(inventory.points) || !inventory.points.length) return null;
     const inventorySig = md5(inventory.points.map((p) => `${p.id}:${String(p.proposition || "").slice(0, 120)}`).join("\n"));
     const atomKey = md5([cHash, ATOMICITY_AUDIT_VERSION, ctx.cfg.jsonMode ? 1 : 0, inventorySig].join("|"));
-    const atomFile = path.join(paths.partsDir, `atomicity-${chunk.index}-${String(cHash).slice(0, 8)}-${ATOMICITY_AUDIT_VERSION}.json`);
+    // 合并缓存优先；未命中回退旧版单文件（只读兼容）
     let cached = null;
-    try {
-      const data = JSON.parse(fs.readFileSync(atomFile, "utf8"));
-      if (data && data.chunkIndex === chunk.index && data.atomKey === atomKey && Array.isArray(data.reviews) && data.applied) cached = data;
-    } catch {
-      /* 无审计缓存 */
+    const atomRec = atomicityCacheStore.get(`${atomKey}:${chunk.index}`);
+    if (atomRec && atomRec.chunkIndex === chunk.index && Array.isArray(atomRec.reviews) && atomRec.applied) cached = atomRec;
+    if (!cached) {
+      try {
+        const atomFile = path.join(paths.partsDir, `atomicity-${chunk.index}-${String(cHash).slice(0, 8)}-${ATOMICITY_AUDIT_VERSION}.json`);
+        const data = JSON.parse(fs.readFileSync(atomFile, "utf8"));
+        if (data && data.chunkIndex === chunk.index && data.atomKey === atomKey && Array.isArray(data.reviews) && data.applied) cached = data;
+      } catch {
+        /* 无审计缓存 */
+      }
     }
     let reviews = cached ? cached.reviews : null;
     let applied = cached ? cached.applied : null;
@@ -482,11 +566,7 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
       applied = res.tallies;
       ms = Date.now() - atomStarted;
       atomCalls.n++;
-      try {
-        fs.writeFileSync(atomFile, JSON.stringify({ chunkIndex: chunk.index, atomKey, contentHash: cHash, promptVersion: ATOMICITY_AUDIT_VERSION, savedAt: nowIso(), reviews, applied: res.tallies }, null, 0), "utf8");
-      } catch {
-        /* 审计缓存写失败不影响主流程 */
-      }
+      atomicityCacheStore.put({ chunkIndex: chunk.index, atomKey, contentHash: cHash, promptVersion: ATOMICITY_AUDIT_VERSION, savedAt: nowIso(), reviews, applied: res.tallies });
       log(`  块 ${chunk.index} 聚焦审计完成（keep ${res.tallies.keep} / split ${res.tallies.split} / rewrite ${res.tallies.rewrite} / merge ${res.tallies.merge ?? 0} / needs_review ${res.tallies.needs_review}）`);
     }
     const appliedResult = applyAtomicityDecisions(inventory, reviews, { log });
@@ -585,7 +665,6 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
       const body = String(chunk.content || "").trim();
       const cHash = contentHashOf(body);
       const cacheKey = cacheKeyFor({ contentHash: cHash, ...ctx.cacheKeyBase });
-      const cacheFile = path.join(paths.partsDir, knowledgeCacheFileName(chunk.index, cHash));
       let extracted;
       try {
         extracted = await extractKnowledgeForChunk({
@@ -634,7 +713,7 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
       const ms = Date.now() - chunkStarted;
       // 该块成功即刻落盘缓存（断点续跑：中断后重跑直接命中；缓存含审计前原清单）
       if (ctx.cfg.cache) {
-        writeKnowledgeCache(cacheFile, {
+        knowledgeCacheStore.put({
           chunkIndex: chunk.index,
           cacheKey,
           contentHash: cHash,
@@ -846,6 +925,12 @@ async function runKnowledgeForDocument({ chunksPath, saveDir, settings, stem: st
   const documentTitle = titleOverride || rows[0]?.documentTitle || stem;
   const effSaveDir = saveDir || resolveKnowledgeSaveDir(path.dirname(chunksPath), stem);
   const out = await runKnowledgeForChunks({ chunks: rows, stem, saveDir: effSaveDir, settings, documentTitle, log, stop, signal, callModel, preflight, force, onProgress, partsDir: path.dirname(chunksPath) });
+  // 总览 MD（统一目录约定新增产物）：单独知识点刚更新 → 重渲 <stem>-overview.md（整体知识点文件缺失时自动降级）
+  try {
+    overviewMd.writeOverviewMd({ chunksPath, stem, documentTitle, saveDir: effSaveDir, log });
+  } catch (e) {
+    log(`总览 MD 生成失败（不影响提取结果）：${e.message}`);
+  }
   return { ...out, stem };
 }
 
@@ -928,6 +1013,7 @@ async function runChunkKnowledgeForChunks({ chunks, stem, saveDir, settings, doc
   const ckPromptHash = promptHash(require("./chunk-knowledge").CHUNK_KNOWLEDGE_PROMPT_EN);
   const paths = chunkKnowledgePaths(saveDir, stem, partsDirOverride);
   fs.mkdirSync(paths.partsDir, { recursive: true });
+  const chunkKnowledgeCacheStore = createMergedCache(paths.partsDir, MERGED_CACHE_NAMES.chunkKnowledge, (r) => `${r.cacheKey}:${r.chunkIndex}`); // 合并缓存（统一目录约定）
 
   const probe = await preflight(ctx.model, { signal });
   if (!probe.ok) throw new Error(`模型服务预检失败（${probe.detail}）。请检查模型配置后重试`);
@@ -941,12 +1027,16 @@ async function runChunkKnowledgeForChunks({ chunks, stem, saveDir, settings, doc
     const body = String(chunk.content || "").trim();
     const cHash = contentHashOf(body);
     const cacheKey = chunkCacheKey(cHash);
-    const file = path.join(paths.partsDir, `chunk-knowledge-${chunk.index}-${String(cHash).slice(0, 8)}.json`);
-    let data;
-    try {
-      data = JSON.parse(fs.readFileSync(file, "utf8"));
-    } catch {
-      return null;
+    // 合并缓存优先；未命中回退旧版单文件（只读兼容）
+    let data = chunkKnowledgeCacheStore.get(`${cacheKey}:${chunk.index}`);
+    if (data && data.chunkIndex !== chunk.index) data = null;
+    if (!data) {
+      const file = path.join(paths.partsDir, `chunk-knowledge-${chunk.index}-${String(cHash).slice(0, 8)}.json`);
+      try {
+        data = JSON.parse(fs.readFileSync(file, "utf8"));
+      } catch {
+        data = null;
+      }
     }
     if (!data || data.chunkIndex !== chunk.index || data.cacheKey !== cacheKey || typeof data.holisticKnowledgePoint !== "string" || !data.holisticKnowledgePoint) return null;
     cacheHits.n++;
@@ -983,11 +1073,10 @@ async function runChunkKnowledgeForChunks({ chunks, stem, saveDir, settings, doc
       const body = String(chunk.content || "").trim();
       const cHash = contentHashOf(body);
       const cacheKey = chunkCacheKey(cHash);
-      const cacheFile = path.join(paths.partsDir, `chunk-knowledge-${chunk.index}-${String(cHash).slice(0, 8)}.json`);
       try {
         const { result } = await extractChunkKnowledgeForChunk({ chunk, settings, model: ctx.model, callModel, tokens: chunkTokens, log, stop, signal });
         if (ctx.cfg.cache) {
-          writeKnowledgeCache(cacheFile, { chunkIndex: chunk.index, cacheKey, contentHash: cHash, promptVersion: CHUNK_KNOWLEDGE_PROMPT_VERSION, savedAt: nowIso(), holisticKnowledgePoint: result.holisticKnowledgePoint, keyConcepts: result.keyConcepts, chunkKind: result.chunkKind });
+          chunkKnowledgeCacheStore.put({ chunkIndex: chunk.index, cacheKey, contentHash: cHash, promptVersion: CHUNK_KNOWLEDGE_PROMPT_VERSION, savedAt: nowIso(), holisticKnowledgePoint: result.holisticKnowledgePoint, keyConcepts: result.keyConcepts, chunkKind: result.chunkKind });
         }
         return { chunk, contentHash: cHash, result, cached: false, tokens: chunkTokens, ms: Date.now() - chunkStarted };
       } catch (e) {
@@ -1085,6 +1174,12 @@ async function runChunkKnowledgeForDocument({ chunksPath, saveDir, settings, ste
   const documentTitle = titleOverride || rows[0]?.documentTitle || stem;
   const effSaveDir = saveDir || resolveKnowledgeSaveDir(path.dirname(chunksPath), stem);
   const out = await runChunkKnowledgeForChunks({ chunks: rows, stem, saveDir: effSaveDir, settings, documentTitle, log, stop, signal, callModel, preflight, force, onProgress, pruneStale: true, partsDir: path.dirname(chunksPath) });
+  // 总览 MD：整体知识点刚更新 → 重渲 <stem>-overview.md（单独知识点文件缺失时自动降级为仅配色内容）
+  try {
+    overviewMd.writeOverviewMd({ chunksPath, stem, documentTitle, saveDir: effSaveDir, log });
+  } catch (e) {
+    log(`总览 MD 生成失败（不影响提取结果）：${e.message}`);
+  }
   return { ...out, stem };
 }
 
@@ -1097,6 +1192,9 @@ module.exports = {
   knowledgeCacheFileName,
   cacheKeyFor,
   loadKnowledgeCache,
+  MERGED_CACHE_NAMES,
+  readJsonlRecords,
+  createMergedCache,
   buildKnowledgeRow,
   sectionsOf,
   resolveExtractionContext,

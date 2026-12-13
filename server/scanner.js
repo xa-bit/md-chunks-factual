@@ -7,7 +7,7 @@
 //   即把该 -chunks.jsonl 加入任务队列——任务 = 用当前切分长度重新划分该分块（对过粗/过大的
 //   旧分块重切）；该文件夹同时默认作为输出保存文件夹（产物原地更新，不另建目录）。
 // 文件模式：显式给路径，两类输入皆可——
-//   *.md            → 常规切分（输出 <md 所在目录>/<stem>-chunks/，或显式 outputDir）；
+//   *.md            → 常规切分（输出 <默认根>/md-chunks-factual/，默认根见 defaultChunksOutDir；或显式 outputDir 下的 md-chunks-factual/）；
 //   *-chunks.jsonl  → 重划分（输出默认其所在文件夹）。
 
 const fs = require("fs");
@@ -44,14 +44,19 @@ function chunksStem(inputPath) {
 
 /**
  * 输出目录留空时的默认产物根目录：
- * md-clean 产物约定为 <stem>-cleaned/<stem>-processed.md——此时产物与 cleaned 目录同级
- *（教材文件夹下，如 <教材文件夹>/<stem>-processed-chunks/）；否则与输入同级。
+ * md-clean 产物约定为 md-clean/<stem>-processed.md（旧版 <stem>-cleaned/ 内）——此时产物
+ * 与 md-clean 目录同级（教材文件夹下）；否则与输入同级。
+ * 产物统一写入固定项目文件夹 md-chunks-factual/（统一目录约定：<教材文件夹>/md-chunks-factual/）。
  */
 function defaultChunksOutDir(inputPath) {
   const dir = path.dirname(String(inputPath));
-  if (/-cleaned$/i.test(path.basename(dir))) return path.dirname(dir);
+  const base = path.basename(dir);
+  if (base === "md-clean" || /-cleaned$/i.test(base)) return path.dirname(dir);
   return dir;
 }
+
+/** 统一产物文件夹名：<教材文件夹>/md-chunks-factual/ */
+const CHUNKS_OUT_DIR_NAME = "md-chunks-factual";
 
 /**
  * 次级扫描：递归遍历 root（含 root 自身），收集「同目录同时存在 <stem>-chunks.md 与
@@ -128,7 +133,7 @@ function scanFiles(files, outputDir) {
       status = fs.existsSync(inputPath) ? "ready" : "missing";
     } else if (/\.md$/i.test(base)) {
       stem = base.replace(/\.md$/i, "");
-      outDir = outputDir ? path.join(outputDir, stem + "-chunks") : path.join(defaultChunksOutDir(inputPath), stem + "-chunks");
+      outDir = path.join(outputDir || defaultChunksOutDir(inputPath), CHUNKS_OUT_DIR_NAME);
       if (isChunksMd(inputPath)) {
         status = "error";
         skipReason = "输入是分块产物（*-chunks.md）；如需重新划分请提供对应的 -chunks.jsonl";
@@ -193,6 +198,7 @@ module.exports = {
   isChunksMd,
   chunksStem,
   defaultChunksOutDir,
+  CHUNKS_OUT_DIR_NAME,
   scanRoot,
   scanFiles,
   outputPaths,

@@ -7,7 +7,7 @@ md-chunks-factual 是 [md-chunks](../md-chunks) 按 research / factual 拆分后
 且都只返回结构化结果、不改写正文。
 
 分块产物（`-chunks.jsonl`）是下游 [chunks-q-factual](../chunks-q-factual) 的输入契约；文献级资源（书名、符号表、术语表…）单独落在 `-resources.json`，与块正文严格分离。
-开启知识提取时，另产出 `<stem>-knowledge.jsonl`（最终知识清单：每行一个 chunk 的知识点/关系/章节覆盖）与 `<stem>-knowledge/` 过程量目录。
+开启知识提取时，另产出 `<stem>-knowledge.jsonl`（最终知识清单：每行一个 chunk 的知识点/关系/章节覆盖）与过程量目录（逐块缓存合并为 `*-cache.jsonl`，见产物表）。
 
 流水线位置：
 
@@ -49,14 +49,14 @@ npm test                              # 离线自测（不联网、不调模型�
 
      | 输入 | 输出目录 | 产物位置 |
      |---|---|---|
-     | md | 留空 | 输入在 `<stem>-cleaned/` 内 → 与 cleaned 同级（教材文件夹）/`<stem>-chunks/`；否则 `<md 所在目录>/<stem>-chunks/` |
-     | md | 目录 `D` | `D/<stem>-chunks/` |
+     | md | 留空 | 输入在 `md-clean/`（旧版 `<stem>-cleaned/`）内 → 与其同级（教材文件夹）/`md-chunks-factual/`；否则 `<md 所在目录>/md-chunks-factual/` |
+     | md | 目录 `D` | `D/md-chunks-factual/` |
      | `*-chunks.jsonl` | 留空 | jsonl 所在文件夹（原地更新） |
      | `*-chunks.jsonl` | 目录 `D` | 直接写进 `D`（不再套 `<stem>-chunks/`） |
 
      例：`…/Physics of Climate-cleaned/Physics of Climate-processed.md` + 输出目录 `…/Physics of Climate`
-     → `…/Physics of Climate/Physics of Climate-processed-chunks/`。
-     另：不要把 `-chunks` 产物目录本身选成输出目录，否则会再套一层 `<stem>-chunks/`。
+     → `…/Physics of Climate/md-chunks-factual/`（统一目录约定：产物文件夹固定为项目名 `md-chunks-factual`）。
+     另：兼容旧版任务目录 `<stem>-chunks/`（从目录名反解 stem）；旧产物可原位继续使用。
 4. **生成任务清单**：逐条判定并在条目里显示目标目录
    - `✔ 已切分`：`<stem>-chunks.jsonl` 存在，**且**同目录 meta 的 `tool = md-chunks-factual`；
    - `○ 待处理`：输入存在但目标产物还没有，或只有 research 版/旧配置的产物；
@@ -147,6 +147,7 @@ npm test                              # 离线自测（不联网、不调模型�
   <保存目录>/
     <stem>-knowledge.jsonl      最终知识清单（每行一个 chunk：textbook / chunkIndex / sections / knowledge / relations）
     <stem>-knowledge.md         人读版知识点清单（只列知识点：按块分组，每条 = id + 类型/显著性/评估 + 命题）
+    <stem>-overview1.md        总览第 1 部（每部 ≤15 块分部；知识点粒度高亮 + 💡 就地对照）
     <stem>-knowledge/           过程量子目录
         knowledge-<i>-<hash>-knowledge-v1.json   逐块提取缓存（断点续跑）
         atomicity-<i>-<hash>-focus-v1.json       逐块聚焦审计缓存（含决策与计数）
@@ -185,7 +186,8 @@ npm test                              # 离线自测（不联网、不调模型�
 | `<stem>-chunks-meta.json` | 运行元数据：`tool` / `version` / `stem` / `input` / `outDir` / `docProfile` / `logicTree` / `taskConfig` / `documentTitle` / `resources`（摘要） / `structure`（章节） / `enrichment`（调用日志） / `counts` / `files`；重划分另含 `rechunkOf` / `before` |
 | `<stem>-knowledge.jsonl` | 可选知识提取最终产物：每行一个 chunk 的知识清单（`textbook` / `chunkIndex` / `sections` / `knowledge[]` / `relations[]` / `extractionStatus`） |
 | `<stem>-knowledge.md` | 可选知识提取人读版：全部知识点按块分组（块号 + 涵盖章节），每条 = id + 类型/显著性/评估结论 + 命题；不含关系与过程信息 |
-| `<stem>-knowledge/` | 可选知识提取过程量：逐块缓存 / `manifest.json` / `extraction-stats.json` / `extraction-audit.md` / `relations.jsonl` |
+| `<stem>-overview1.md`, `<stem>-overview2.md`, … | **总览（汇总信息文件，自动分部：每部 ≤15 块，防预览卡顿；头部含跨部导航）**：每部两节——一、本部 Chunks 编号 × 整体知识点（表格，编号可锚点跳转）；二、本部 Chunks 完整内容 × 单独知识点就地对照。高亮为**知识点粒度**：正文仅高亮知识点依赖的原文依据（`sourceEvidence` 精确/空白归一化定位；未依据部分保持原样；依据落在**列表**时逐项高亮、落在 **$$ 公式块**时整块 div 高亮（KaTeX/MathJax 定界符不受影响）、落在表格/标题时不高亮并在该知识点笔记如实呈现），每个知识点循环 8 色（块内按出现顺序交替），依据展示完全后立即以 💡 同色引用行**就地**插在依据段落之后（非块末堆放；正文高亮色与笔记色严格同源——按知识点首次出现顺序循环 8 色；引文与先前知识点完全相同时笔记标注「依据与 Kx 相同」）；无法定位或未提供依据的知识点收进块末并标注。知识提取与整体知识点每轮完成后自动重渲；缺哪个知识文件即降级生成；CLI 可手动重出：`node scripts/export-overview.js <stem>-chunks.jsonl` |
+| `<stem>-knowledge/`（或与 chunks 产物合并的目录） | 可选知识提取过程量：**合并缓存 `knowledge-cache.jsonl` / `keep-cache.jsonl` / `atomicity-cache.jsonl` / `chunk-knowledge-cache.jsonl`**（逐块缓存按 `缓存键:块号` 复合键合并为单一 JSONL，不再产生 `knowledge-N-*.json` 等逐块单文件；旧单文件只读兼容）/ `knowledge-manifest.json` / `knowledge-stats.json` / `knowledge-audit.md` / `relations.jsonl` |
 
 `charLen` 只度量**原始块正文**，不含前提、符号定义等补充区；`content` 只含原文，符号定义与引用信息全部在独立字段。
 
@@ -220,7 +222,7 @@ node scripts/run-knowledge.js <stem>-chunks.jsonl [--out <保存目录>] [--know
 npm test
 ```
 
-`--out` **必填**（run-files），含义与 Web 的「输出目录」一致（md → `<out>/<stem>-chunks/`；jsonl → 直接写进 `<out>`）。其余参数沿用 `server/state.json` 里的设置，`--force` / `--limit` 仅对本次运行临时覆盖、不回写配置文件。
+`--out` **必填**（run-files），含义与 Web 的「输出目录」一致（md → `<out>/md-chunks-factual/`；jsonl → 直接写进 `<out>`）。其余参数沿用 `server/state.json` 里的设置，`--force` / `--limit` 仅对本次运行临时覆盖、不回写配置文件。
 `--knowledge`：切分完成后逐篇执行知识提取（最终 `<stem>-knowledge.jsonl` 直接落 `--out` 目录，过程量落 `<stem>-knowledge/`）。
 `run-knowledge.js`：对已有 `-chunks.jsonl` **只**跑知识提取（不重切分）；API Key 可用环境变量 `KNOWLEDGE_API_KEY` 临时注入（不落盘）。
 

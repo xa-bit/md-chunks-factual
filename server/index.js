@@ -19,7 +19,7 @@ const fs = require("fs");
 const { execFile } = require("child_process");
 
 const { processDocument } = require("./pipeline");
-const { scanRoot, scanFiles, outputPaths, isChunksJsonl, isChunksMd, chunksStem, defaultChunksOutDir } = require("./scanner");
+const { scanRoot, scanFiles, outputPaths, isChunksJsonl, isChunksMd, chunksStem, defaultChunksOutDir, CHUNKS_OUT_DIR_NAME } = require("./scanner");
 const { computeChunks } = require("./chunker");
 const { loadChunksFile } = require("./review");
 const { loadState, saveState, MODEL_PROVIDERS, recommendedSplitLengths } = require("./state");
@@ -253,17 +253,18 @@ async function handleApi(req, res, pathname, body) {
     if (!rechunk && isChunksMd(inputPath))
       return sendJson(res, 400, { error: "输入是分块产物（*-chunks.md）；如需重新划分请提供对应的 -chunks.jsonl" });
     if (!fs.existsSync(inputPath)) return sendJson(res, 400, { error: "文件不存在: " + inputPath });
-    // 产物 stem 与输出目录：md → <stem>-chunks/ 约定；-chunks.jsonl → 默认所在文件夹（成对产物处）
+    // 产物 stem 与输出目录：md → 固定项目文件夹 md-chunks-factual/ 约定；-chunks.jsonl → 默认所在文件夹（成对产物处）
     let stem, effOut;
     if (rechunk) {
       stem = chunksStem(inputPath);
       effOut = outDir || path.dirname(inputPath);
     } else {
       const mdStem = path.basename(inputPath).replace(/\.md$/i, "");
+      // 兼容旧任务目录名 <stem>-chunks：从目录名反解 stem；新约定目录名固定 md-chunks-factual，stem 取 md 文件名
       const dirStem = /^(.+)-chunks$/.exec(path.basename(outDir || ""));
       stem = dirStem ? dirStem[1] : mdStem;
-      // 输出目录留空：md-clean 产物（<stem>-cleaned/ 内）→ 产物与 cleaned 同级（教材文件夹）；否则与输入同级
-      effOut = outDir || path.join(defaultChunksOutDir(inputPath), mdStem + "-chunks");
+      // 输出目录留空：md-clean 产物（md-clean/ 内，旧版 <stem>-cleaned/ 内）→ 产物与 md-clean 同级（教材文件夹）；否则与输入同级
+      effOut = outDir || path.join(defaultChunksOutDir(inputPath), CHUNKS_OUT_DIR_NAME);
     }
     const paths = outputPaths(effOut, stem);
     // done 判定：仅当现有产物确由本工具（factual）生成时才视为已完成；research 版/旧配置

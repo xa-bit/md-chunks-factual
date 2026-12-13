@@ -250,13 +250,19 @@ check("次级扫描：未重划分过 → ready", scanned[0].status === "ready")
 const fileMd = path.join(tmp, "book.md");
 fs.writeFileSync(fileMd, SAMPLE_MD);
 const entries = scanFiles([fileMd]);
-check("文件模式 md：输出 = <所在目录>/<stem>-chunks/", entries[0].outDir === path.join(tmp, "book-chunks") && entries[0].status === "ready");
+check("文件模式 md：输出 = <所在目录>/md-chunks-factual/", entries[0].outDir === path.join(tmp, "md-chunks-factual") && entries[0].status === "ready");
   const cleanedDir = path.join(tmp, "stewart-cleaned");
   fs.mkdirSync(cleanedDir, { recursive: true });
   const cleanedMd = path.join(cleanedDir, "stewart-processed.md");
   fs.writeFileSync(cleanedMd, SAMPLE_MD);
   const entriesCleaned = scanFiles([cleanedMd]);
-  check("文件模式 md（<stem>-cleaned/ 内）：输出与 cleaned 同级（教材文件夹）", entriesCleaned[0].outDir === path.join(tmp, "stewart-processed-chunks"), entriesCleaned[0].outDir);
+  check("文件模式 md（<stem>-cleaned/ 内）：输出与 cleaned 同级 md-chunks-factual/（教材文件夹）", entriesCleaned[0].outDir === path.join(tmp, "md-chunks-factual"), entriesCleaned[0].outDir);
+  const mdCleanDir = path.join(tmp, "md-clean");
+  fs.mkdirSync(mdCleanDir, { recursive: true });
+  const mdCleanMd = path.join(mdCleanDir, "stewart-processed.md");
+  fs.writeFileSync(mdCleanMd, SAMPLE_MD);
+  const entriesMdClean = scanFiles([mdCleanMd]);
+  check("文件模式 md（md-clean/ 内）：输出与 md-clean 同级 md-chunks-factual/（教材文件夹）", entriesMdClean[0].outDir === path.join(tmp, "md-chunks-factual"), entriesMdClean[0].outDir);
 const entriesJsonl = scanFiles([path.join(pairDir, "doc-chunks.jsonl")]);
 check("文件模式 jsonl：默认输出 = 所在文件夹", entriesJsonl[0].outDir === pairDir && entriesJsonl[0].status === "ready");
 const entriesBad = scanFiles([path.join(pairDir, "doc-chunks.md")]);
@@ -1051,6 +1057,75 @@ async function knowledgeTests() {
   const r1 = await kpipe.runKnowledgeForChunks({ chunks: knChunks, stem: "kn-doc", saveDir: knDir, settings: knS, documentTitle: "Selftest Book of Climate", callModel: e2eMock, preflight: knPreflight, force: true });
   const knPaths = kpipe.knowledgePaths(knDir, "kn-doc");
   check("端到端：最终 jsonl 直接落保存目录，过程量齐全（knowledge- 前缀命名，防合并目录碰撞）", fs.existsSync(knPaths.final) && ["knowledge-manifest.json", "knowledge-stats.json", "knowledge-audit.md", "relations.jsonl"].every((f) => fs.existsSync(path.join(knPaths.partsDir, f))));
+  // 合并缓存（统一目录约定）：成功块写 knowledge-cache.jsonl / keep-cache.jsonl（atomicity 仅在开启审计时产生），不再新增逐块单文件
+  const mergedNames = ["knowledge-cache.jsonl", "keep-cache.jsonl"];
+  check("合并缓存：两层缓存各合并为单一 JSONL 且可读回", mergedNames.every((n) => fs.existsSync(path.join(knPaths.partsDir, n))) && kpipe.readJsonlRecords(path.join(knPaths.partsDir, "knowledge-cache.jsonl")).length === 1 && kpipe.readJsonlRecords(path.join(knPaths.partsDir, "keep-cache.jsonl")).length === 1);
+  const legacySingles = fs.readdirSync(knPaths.partsDir).filter((f) => /^(knowledge|keep|atomicity|chunk-knowledge)-\d+-/.test(f));
+  check("合并缓存：不再产生 knowledge-N/keep-N/atomicity-N 逐块单文件", legacySingles.length === 0, legacySingles);
+  // 总览 MD（分部 + 知识点粒度高亮 + 就地插入）：每部 ≤15 块；正文只高亮知识点依据；💡 同色笔记紧跟依据段落
+  const ov = require("../server/overview-md");
+  const ovDir = fs.mkdtempSync(path.join(os.tmpdir(), "mdcf-ov-selftest-"));
+  const ovContent1 = "Alpha sentence one about waves.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nBeta sentence two about tides plain.";
+  const ovContent2 = "Gamma paragraph of chunk two.";
+  fs.writeFileSync(path.join(ovDir, "kn-doc-chunks.jsonl"),
+    JSON.stringify({ index: 1, summary: "C1 > s1", charLen: 80, content: ovContent1 }) + "\n" +
+    JSON.stringify({ index: 2, summary: "C2 > s2", charLen: 30, content: ovContent2 }) + "\n", "utf8");
+  fs.writeFileSync(path.join(ovDir, "kn-doc-chunk-knowledge.jsonl"),
+    JSON.stringify({ chunkIndex: 1, holisticKnowledgePoint: "H1", keyConcepts: ["k-a"], chunkKind: "exposition" }) + "\n" +
+    JSON.stringify({ chunkIndex: 2, holisticKnowledgePoint: "H2", keyConcepts: [], chunkKind: "procedure" }) + "\n", "utf8");
+  fs.writeFileSync(path.join(ovDir, "kn-doc-knowledge.jsonl"),
+    JSON.stringify({ chunkIndex: 1, extractionStatus: "success", knowledge: [
+      { id: "K1", proposition: "point one", knowledgeType: "fact", sourceEvidence: ["Alpha sentence one about waves."], individualAssessment: { disposition: "eligible" } },
+      { id: "K2", proposition: "point two", knowledgeType: "definition", sourceEvidence: ["Beta sentence two about tides"] },
+      { id: "K3", proposition: "point missing", knowledgeType: "fact", sourceEvidence: ["xyz nowhere"] },
+      { id: "K4", proposition: "point no evidence", knowledgeType: "fact", sourceEvidence: [] },
+    ] }) + "\n" +
+    JSON.stringify({ chunkIndex: 2, extractionStatus: "failed", extractionError: "boom", knowledge: [] }) + "\n", "utf8");
+  const ovParts = ov.buildOverviewParts({ chunksPath: path.join(ovDir, "kn-doc-chunks.jsonl"), stem: "kn-doc", documentTitle: "OV Book", saveDir: ovDir });
+  const t1 = ovParts.parts[0].markdown;
+  check("总览MD：分部命名与头部导航（默认每部≤15块→单部无多余导航）", ovParts.parts.length === 1 && ovParts.parts[0].file === "kn-doc-overview1.md" && t1.includes("分块 × 知识点 总览") && t1.includes("## 一、本部 Chunks 编号与整体知识点") && t1.includes("## 二、本部 Chunks 完整内容 × 单独知识点") && t1.includes("单独知识点 4 条"));
+  check("总览MD：整体知识点表格含锚点跳转", t1.includes("| [1](#ck-001)") && t1.includes("`k-a`") && t1.includes("H2"));
+  check("总览MD：正文只高亮知识点依据（未依据词 plain 与结构表格不高亮）", t1.includes('background-color:#FFF3B0; border-radius:3px; padding:0 3px;">Alpha sentence one about waves.</span>') && t1.includes("| a | b |") && !t1.includes('padding:0 3px;">| a') && t1.includes('</span> plain.'));
+  check("总览MD：💡 知识点笔记就地插在依据段落之后（K1 黄、K2 绿交替，含类型/评估标签）", t1.includes('> 💡 <span style="background-color:#FFF3B0; color:#8A6D00; border-radius:3px; padding:1px 4px;">**K1** 〔fact〕〔eligible〕 point one</span>') && t1.includes('color:#1E6B3A; border-radius:3px; padding:1px 4px;">**K2** 〔definition〕 point two</span>'));
+  const t1kp1 = t1.indexOf("point one</span>");
+  const t1beta = t1.indexOf("Beta sentence");
+  check("总览MD：K1 笔记在 K2 依据之前（就近插入而非块末堆放）", t1kp1 > 0 && t1kp1 < t1beta);
+  check("总览MD：区分两类无锚点知识点（证据失配 vs 上游未提供证据）", t1.includes("提供了来源证据但未能定位到正文") && t1.includes("point missing") && t1.includes("上游未提供来源证据") && t1.includes("point no evidence"));
+  // 列表/公式块高亮（修复:列表与 $$ 公式内依据此前整体跳过 → 笔记无正文同色锚点）
+  const ovDir3 = fs.mkdtempSync(path.join(os.tmpdir(), "mdcf-ov3-selftest-"));
+  const c3 = "Intro paragraph.\n\n- list item with evidence one\n- second item plain\n\n$$I = I_0 \\exp(-kx)$$\n\nClosing paragraph with evidence two.";
+  fs.writeFileSync(path.join(ovDir3, "s3-chunks.jsonl"), JSON.stringify({ index: 1, summary: "s", charLen: 60, content: c3 }) + "\n", "utf8");
+  fs.writeFileSync(path.join(ovDir3, "s3-knowledge.jsonl"), JSON.stringify({ chunkIndex: 1, extractionStatus: "success", knowledge: [
+    { id: "K1", proposition: "list point", knowledgeType: "fact", sourceEvidence: ["list item with evidence one"] },
+    { id: "K2", proposition: "math point", knowledgeType: "model", sourceEvidence: ["$$I = I_0 \\exp(-kx)$$"] },
+    { id: "K3", proposition: "close point", knowledgeType: "fact", sourceEvidence: ["Closing paragraph with evidence two."] },
+  ] }) + "\n", "utf8");
+  const ov3 = ov.buildOverviewParts({ chunksPath: path.join(ovDir3, "s3-chunks.jsonl"), stem: "s3", documentTitle: "S3", saveDir: ovDir3 });
+  const t3 = ov3.parts[0].markdown;
+  check("总览MD：列表项内依据逐项高亮（标记符留在 span 外）", /- <span style="background-color:#FFF3B0; border-radius:3px; padding:0 3px;">list item with evidence one<\/span>/.test(t3) && t3.includes("- second item plain"));
+  check("总览MD：公式块整块 div 高亮且保住 $$ 定界符", t3.includes('<div style="background-color:#D9F2D9; border-radius:4px; padding:2px 8px; margin:4px 0;">') && t3.includes("$$I = I_0 \\exp(-kx)$$"));
+  check("总览MD：列表/公式依据的笔记有正文同色锚点（K1 黄/K2 绿/K3 蓝三色齐备）", t3.includes('color:#8A6D00; border-radius:3px; padding:1px 4px;">**K1**') && t3.includes('color:#1E6B3A; border-radius:3px; padding:1px 4px;">**K2**') && t3.includes('color:#1D4F91; border-radius:3px; padding:1px 4px;">**K3**'));
+  check("总览MD：失败块占位（不高亮、如实标注）", ovParts.parts[0].markdown.includes("本块知识点提取失败：boom"));
+  // 分片：maxChunksPerPart=1 → 2 部，文件名 overview1/overview2，头部含第 x/y 部与跨部导航
+  const ovSplit = ov.buildOverviewParts({ chunksPath: path.join(ovDir, "kn-doc-chunks.jsonl"), stem: "kn-doc", documentTitle: "OV Book", saveDir: ovDir, maxChunksPerPart: 1 });
+  check("总览MD：分片（每部1块→2部，命名 overview1/overview2，含跨部导航）", ovSplit.parts.length === 2 && ovSplit.parts[1].file === "kn-doc-overview2.md" && ovSplit.parts[0].markdown.includes("（第 1/2 部）") && ovSplit.parts[0].markdown.includes("kn-doc-overview2.md") && ovSplit.parts[1].markdown.includes("Gamma paragraph of chunk two."));
+  // 落盘：写出分部并清理旧版单文件 overview.md
+  fs.writeFileSync(path.join(ovDir, "kn-doc-overview.md"), "stale", "utf8");
+  const ovOut = ov.writeOverviewMd({ chunksPath: path.join(ovDir, "kn-doc-chunks.jsonl"), stem: "kn-doc", saveDir: ovDir, log: () => {} });
+  check("总览MD：writeOverviewMd 落盘分部并删除旧版单文件", ovOut && ovOut.outPaths.every((f) => fs.existsSync(f)) && ovOut.outPaths[0].endsWith("kn-doc-overview1.md") && !fs.existsSync(path.join(ovDir, "kn-doc-overview.md")));
+  // 顺序≠编号 + 共享证据：K2 证据最靠前（应黄），K1 证据靠后（应绿），K3 与 K2 引文相同（占位让与 K2）
+  const ovDir2 = fs.mkdtempSync(path.join(os.tmpdir(), "mdcf-ov2-selftest-"));
+  const c2 = "Early sentence one here.\n\nLater sentence two here.\n\nUnrelated tail words.";
+  fs.writeFileSync(path.join(ovDir2, "s2-chunks.jsonl"), JSON.stringify({ index: 1, summary: "s", charLen: 40, content: c2 }) + "\n", "utf8");
+  fs.writeFileSync(path.join(ovDir2, "s2-knowledge.jsonl"), JSON.stringify({ chunkIndex: 1, extractionStatus: "success", knowledge: [
+    { id: "K1", proposition: "later point", knowledgeType: "fact", sourceEvidence: ["Later sentence two here."] },
+    { id: "K2", proposition: "early point", knowledgeType: "fact", sourceEvidence: ["Early sentence one here."] },
+    { id: "K3", proposition: "shared point", knowledgeType: "fact", sourceEvidence: ["Early sentence one here."] },
+  ] }) + "\n", "utf8");
+  const ov2 = ov.buildOverviewParts({ chunksPath: path.join(ovDir2, "s2-chunks.jsonl"), stem: "s2", documentTitle: "S2", saveDir: ovDir2 });
+  const t2 = ov2.parts[0].markdown;
+  check("总览MD：正文span色=笔记色（顺序≠编号时同色，修复错位bug；K3 与 K2 同起点参与排色）", t2.includes('background-color:#FFF3B0; border-radius:3px; padding:0 3px;">Early sentence one here.</span>') && t2.includes('background-color:#D9E8FB; border-radius:3px; padding:0 3px;">Later sentence two here.</span>') && t2.includes('color:#8A6D00; border-radius:3px; padding:1px 4px;">**K2**') && t2.includes('color:#1D4F91; border-radius:3px; padding:1px 4px;">**K1**'));
+  check("总览MD：共享证据知识点标注「依据与 Kx 相同」且紧跟其后", t2.includes("**K3** 〔fact〕 shared point（依据与 K2 相同）") && t2.indexOf("**K2**") < t2.indexOf("**K3**"));
   const knRows = kpipe.loadKnowledgeFile(knPaths.final);
   check("端到端：最终行含 textbook/编号（阿拉伯数字）/章节/知识点", knRows.length === 3 && knRows[0].textbook === "Selftest Book of Climate" && knRows[0].chunkIndex === 1 && knRows[0].chunkId === "chunk-001" && knRows[0].sections.chapter.includes("3.2") && knRows[0].knowledge.length === 2);
   check("端到端：失败块不中断整篇（标记 failed + 错误信息，不写缓存）", knRows[1].extractionStatus === "failed" && knRows[1].knowledge.length === 0 && /mock chunk-2 failure/.test(knRows[1].extractionError || ""));

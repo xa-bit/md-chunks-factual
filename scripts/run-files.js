@@ -2,7 +2,7 @@
 
 /**
  * CLI 批处理：node scripts/run-files.js <md文件...> --out <输出目录> [--force] [--limit N] [--knowledge]
- * 直接调用切分流水线（不经过 Web 服务）。产物：<输出目录>/<stem>-chunks/。
+ * 直接调用切分流水线（不经过 Web 服务）。产物：<输出目录>/md-chunks-factual/。
  * --knowledge：切分完成后对每篇执行可选科学知识提取（settings.taskConfig.knowledgeExtraction；
  * 最终 <stem>-knowledge.jsonl 直接落在输出目录，过程量落 <stem>-knowledge/ 子目录）。
  * 仅知识提取（已有 -chunks.jsonl 输入）：scripts/run-knowledge.js。
@@ -45,7 +45,7 @@ async function main() {
   if (opt.kpl > 0) settings.taskConfig.knowledgeExtraction.knowledgePointLength = Math.round(opt.kpl);
   const knowledgeEnabled = settings.taskConfig.knowledgeExtraction.enabled === true;
 
-  const entries = scanFiles(files, opt.out); // 统一 <输出目录>/<stem>-chunks/ 约定（与 Web 扫描一致）
+  const entries = scanFiles(files, opt.out); // 统一 <输出目录>/md-chunks-factual/ 约定（与 Web 扫描一致）
   let ok = 0;
   let fail = 0;
   for (const entry of entries) {
