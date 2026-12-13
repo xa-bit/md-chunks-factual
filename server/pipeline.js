@@ -167,7 +167,9 @@ function analysisStats(analysis, stats) {
 /** 入口一：md 文件 → 结构识别 + 章优先切分 → <dir>/<stem>-chunks/ */
 async function chunkDocument({ inputPath, outDir, settings, stem: stemOverride, log = () => {}, stop = { stopped: false } }) {
   const started = Date.now();
-  const stem = stemOverride || path.basename(inputPath).replace(/\.md$/i, "");
+  // 产物命名去掉 md-clean 的 -processed 后缀（2026-12-13 约定）：Coastal Dynamics-processed.md → Coastal Dynamics-chunks.jsonl/-knowledge.jsonl
+  // 全家桶文件名（chunks/chunk-knowledge/knowledge/q/a）随此派生，保持同 stem 一致
+  const stem = (stemOverride || path.basename(inputPath).replace(/\.md$/i, "")).replace(/-processed$/i, "");
   if (/-chunks\.md$/i.test(path.basename(inputPath))) {
     throw new Error("输入是分块产物（*-chunks.md，信息文件），不能再切分：如需重新划分请直接提供 <stem>-chunks.jsonl");
   }
