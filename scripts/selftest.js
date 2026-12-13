@@ -1238,6 +1238,9 @@ async function knowledgeTests() {
   const ckR2 = await kpipe.runChunkKnowledgeForChunks({ chunks: ckChunks.filter((c) => c.index !== 3), stem: "ck-doc", saveDir: ckDir, settings: ckS, documentTitle: "Selftest Book of Climate", callModel: async (cfg, prompt, opts) => { ckRerunCalls++; recordUsage(opts.tokens, opts.stage, { prompt_tokens: 30, completion_tokens: 10, total_tokens: 40 }, "stop"); return CK_OUT; }, preflight: knPreflight });
   const ckRows2 = kpipe.loadChunkKnowledgeFile(ckPaths.final);
   check("整体知识点缓存：成功块命中零调用，失败块重跑修复（成功 2/2）", ckR2.stats.cacheHits === 1 && ckRerunCalls === 1 && ckRows2.filter((r) => r.extractionStatus === "success").length === 2 && ckRows2.length === 3);
+  // 重划分场景：块集缩小（去掉 index 2）→ 文档级运行（pruneStale）清除越界残留行
+  const ckR3 = await kpipe.runChunkKnowledgeForChunks({ chunks: ckChunks.filter((c) => c.index === 1), stem: "ck-doc", saveDir: ckDir, settings: ckS, documentTitle: "Selftest Book of Climate", callModel: async (cfg, prompt, opts) => { recordUsage(opts.tokens, opts.stage, { prompt_tokens: 30, completion_tokens: 10, total_tokens: 40 }, "stop"); return CK_OUT; }, preflight: knPreflight, pruneStale: true });
+  check("整体知识点重划分：文档级运行清除旧块集残留行（3 行 → 1 行）", ckR3.rows.length === 1 && ckR3.rows[0].chunkIndex === 1);
   fs.rmSync(ckDir, { recursive: true, force: true });
 
   fs.rmSync(knDir, { recursive: true, force: true });

@@ -917,7 +917,7 @@ function buildChunkKnowledgeRow({ chunk, stem, documentTitle, status, result, er
  * 对一组最终 chunk 行执行块整体知识点提取并落盘（缓存断点续跑；失败行重跑覆盖）。
  * 模型/并发/缓存等配置复用 taskConfig.knowledgeExtraction（同一模型槽位）。
  */
-async function runChunkKnowledgeForChunks({ chunks, stem, saveDir, settings, documentTitle, log = () => {}, stop = { stopped: false }, signal, callModel, preflight = preflightModel, force = false, onProgress = null }) {
+async function runChunkKnowledgeForChunks({ chunks, stem, saveDir, settings, documentTitle, log = () => {}, stop = { stopped: false }, signal, callModel, preflight = preflightModel, force = false, onProgress = null, pruneStale = false }) {
   const startedAt = nowIso();
   const started = Date.now();
   const ctx = resolveExtractionContext(settings); // 模型槽位/并发/缓存/jsonMode 复用知识提取配置
@@ -1026,6 +1026,13 @@ async function runChunkKnowledgeForChunks({ chunks, stem, saveDir, settings, doc
     for (const row of rows) map.set(row.chunkIndex, row);
     merged = [...map.values()].sort((a, b) => a.chunkIndex - b.chunkIndex);
   }
+  if (pruneStale) {
+    // 整篇运行（重划分后块集变化）：清除当前块集之外的残留行（旧划分的越界行）
+    const liveIdx = new Set((chunks || []).map((c) => c.index));
+    const before = merged.length;
+    merged = merged.filter((r) => liveIdx.has(r.chunkIndex));
+    if (merged.length !== before) log(`已清除旧划分残留行 ${before - merged.length} 条（块集变化）`);
+  }
   fs.writeFileSync(paths.final, merged.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
 
   // 过程量：manifest / stats / audit
@@ -1073,7 +1080,7 @@ async function runChunkKnowledgeForDocument({ chunksPath, saveDir, settings, ste
   const stem = stemOverride || path.basename(chunksPath).replace(/-chunks\.jsonl$/i, "").replace(/\.jsonl$/i, "");
   const documentTitle = titleOverride || rows[0]?.documentTitle || stem;
   const effSaveDir = saveDir || resolveKnowledgeSaveDir(path.dirname(chunksPath), stem);
-  const out = await runChunkKnowledgeForChunks({ chunks: rows, stem, saveDir: effSaveDir, settings, documentTitle, log, stop, signal, callModel, preflight, force, onProgress });
+  const out = await runChunkKnowledgeForChunks({ chunks: rows, stem, saveDir: effSaveDir, settings, documentTitle, log, stop, signal, callModel, preflight, force, onProgress, pruneStale: true });
   return { ...out, stem };
 }
 
