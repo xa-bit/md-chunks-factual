@@ -61,11 +61,15 @@ function resolveKnowledgeSaveDir(outDir, stem) {
   return base === `${stem}-chunks` ? path.dirname(String(outDir)) : String(outDir);
 }
 
-/** 保存目录 → { final: 最终 jsonl 路径, partsDir: 过程量子目录 } */
-function knowledgePaths(saveDir, stem) {
+/**
+ * 保存目录 → { final: 最终 jsonl 路径, partsDir: 过程量目录 }。
+ * 过程量与 chunks 产物合并保存：给 chunksDir（即 -chunks.jsonl 所在目录）时过程量
+ * 落在该目录；未给时回退独立子目录 <saveDir>/<stem>-knowledge（旧布局兼容）。
+ */
+function knowledgePaths(saveDir, stem, chunksDir) {
   return {
     final: path.join(saveDir, `${stem}-knowledge.jsonl`),
-    partsDir: path.join(saveDir, `${stem}-knowledge`),
+    partsDir: chunksDir || path.join(saveDir, `${stem}-knowledge`),
   };
 }
 
@@ -331,11 +335,11 @@ function resolveExtractionContext(settings) {
  * @param {boolean} [p.force] 忽略缓存重新提取
  * @returns {Promise<{rows, paths, stats, auditEntries, manifest}>}
  */
-async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, documentTitle, log = () => {}, stop = { stopped: false }, signal, callModel, preflight = preflightModel, force = false, onProgress = null }) {
+async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, documentTitle, log = () => {}, stop = { stopped: false }, signal, callModel, preflight = preflightModel, force = false, onProgress = null, partsDir: partsDirOverride = null }) {
   const startedAt = nowIso();
   const started = Date.now();
   const ctx = resolveExtractionContext(settings);
-  const paths = knowledgePaths(saveDir, stem);
+  const paths = knowledgePaths(saveDir, stem, partsDirOverride);
   const pointsMdPath = path.join(saveDir, `${stem}-knowledge.md`); // 人读版知识点清单（只列知识点，按块分组）
   fs.mkdirSync(paths.partsDir, { recursive: true });
 
@@ -796,18 +800,18 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
       pointsMd: path.basename(pointsMdPath),
       partsDir: path.basename(paths.partsDir),
       relations: "relations.jsonl",
-      stats: "extraction-stats.json",
-      audit: "extraction-audit.md",
+      stats: "knowledge-stats.json",
+      audit: "knowledge-audit.md",
     },
   };
 
   fs.writeFileSync(paths.final, merged.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
   fs.writeFileSync(pointsMdPath, buildKnowledgePointsMarkdown({ stem, documentTitle, rows: merged }), "utf8");
   fs.writeFileSync(path.join(paths.partsDir, "relations.jsonl"), relationsRows.map((r) => JSON.stringify(r)).join("\n") + (relationsRows.length ? "\n" : ""), "utf8");
-  fs.writeFileSync(path.join(paths.partsDir, "extraction-stats.json"), JSON.stringify(stats, null, 2), "utf8");
-  fs.writeFileSync(path.join(paths.partsDir, "manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
+  fs.writeFileSync(path.join(paths.partsDir, "knowledge-stats.json"), JSON.stringify(stats, null, 2), "utf8");
+  fs.writeFileSync(path.join(paths.partsDir, "knowledge-manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
   fs.writeFileSync(
-    path.join(paths.partsDir, "extraction-audit.md"),
+    path.join(paths.partsDir, "knowledge-audit.md"),
     buildAuditMarkdown({
       stem,
       modelId: ctx.modelId,
@@ -841,7 +845,7 @@ async function runKnowledgeForDocument({ chunksPath, saveDir, settings, stem: st
   const stem = stemOverride || path.basename(chunksPath).replace(/-chunks\.jsonl$/i, "").replace(/\.jsonl$/i, "");
   const documentTitle = titleOverride || rows[0]?.documentTitle || stem;
   const effSaveDir = saveDir || resolveKnowledgeSaveDir(path.dirname(chunksPath), stem);
-  const out = await runKnowledgeForChunks({ chunks: rows, stem, saveDir: effSaveDir, settings, documentTitle, log, stop, signal, callModel, preflight, force, onProgress });
+  const out = await runKnowledgeForChunks({ chunks: rows, stem, saveDir: effSaveDir, settings, documentTitle, log, stop, signal, callModel, preflight, force, onProgress, partsDir: path.dirname(chunksPath) });
   return { ...out, stem };
 }
 
@@ -866,11 +870,11 @@ function loadKnowledgeFile(file) {
 // <saveDir>/<stem>-chunk-knowledge/（过程量：逐块缓存 / manifest / stats / audit）
 // ---------------------------------------------------------------------------
 
-/** 保存目录 → { final, partsDir }（与 knowledgePaths 同约定，后缀不同） */
-function chunkKnowledgePaths(saveDir, stem) {
+/** 保存目录 → { final, partsDir }（与 knowledgePaths 同约定：过程量并入 chunksDir） */
+function chunkKnowledgePaths(saveDir, stem, chunksDir) {
   return {
     final: path.join(saveDir, `${stem}-chunk-knowledge.jsonl`),
-    partsDir: path.join(saveDir, `${stem}-chunk-knowledge`),
+    partsDir: chunksDir || path.join(saveDir, `${stem}-chunk-knowledge`),
   };
 }
 
@@ -917,12 +921,12 @@ function buildChunkKnowledgeRow({ chunk, stem, documentTitle, status, result, er
  * 对一组最终 chunk 行执行块整体知识点提取并落盘（缓存断点续跑；失败行重跑覆盖）。
  * 模型/并发/缓存等配置复用 taskConfig.knowledgeExtraction（同一模型槽位）。
  */
-async function runChunkKnowledgeForChunks({ chunks, stem, saveDir, settings, documentTitle, log = () => {}, stop = { stopped: false }, signal, callModel, preflight = preflightModel, force = false, onProgress = null, pruneStale = false }) {
+async function runChunkKnowledgeForChunks({ chunks, stem, saveDir, settings, documentTitle, log = () => {}, stop = { stopped: false }, signal, callModel, preflight = preflightModel, force = false, onProgress = null, pruneStale = false, partsDir: partsDirOverride = null }) {
   const startedAt = nowIso();
   const started = Date.now();
   const ctx = resolveExtractionContext(settings); // 模型槽位/并发/缓存/jsonMode 复用知识提取配置
   const ckPromptHash = promptHash(require("./chunk-knowledge").CHUNK_KNOWLEDGE_PROMPT_EN);
-  const paths = chunkKnowledgePaths(saveDir, stem);
+  const paths = chunkKnowledgePaths(saveDir, stem, partsDirOverride);
   fs.mkdirSync(paths.partsDir, { recursive: true });
 
   const probe = await preflight(ctx.model, { signal });
@@ -1039,8 +1043,8 @@ async function runChunkKnowledgeForChunks({ chunks, stem, saveDir, settings, doc
   const durationSec = Math.round((Date.now() - started) / 1000);
   const tokens = mergeTokenStats(statsList);
   const stats = { success: counts.success, failed: counts.failed, skipped: counts.skipped, cacheHits: cacheHits.n, totalChunks: (chunks || []).length, tokens };
-  fs.writeFileSync(path.join(paths.partsDir, "extraction-stats.json"), JSON.stringify({ ...stats, byChunkKind: auditEntries.reduce((m, a) => { if (a.kind) m[a.kind] = (m[a.kind] || 0) + 1; return m; }, {}) }, null, 2), "utf8");
-  fs.writeFileSync(path.join(paths.partsDir, "manifest.json"), JSON.stringify({
+  fs.writeFileSync(path.join(paths.partsDir, "chunk-knowledge-stats.json"), JSON.stringify({ ...stats, byChunkKind: auditEntries.reduce((m, a) => { if (a.kind) m[a.kind] = (m[a.kind] || 0) + 1; return m; }, {}) }, null, 2), "utf8");
+  fs.writeFileSync(path.join(paths.partsDir, "chunk-knowledge-manifest.json"), JSON.stringify({
     tool: "md-chunks-factual",
     kind: "chunk-knowledge-extraction",
     schemaVersion: 1,
@@ -1053,7 +1057,7 @@ async function runChunkKnowledgeForChunks({ chunks, stem, saveDir, settings, doc
     model: { key: ctx.cfg.modelKey, modelId: ctx.modelId },
     prompt: { version: CHUNK_KNOWLEDGE_PROMPT_VERSION, hash: ckPromptHash },
     extraction: counts,
-    outputs: { final: path.basename(paths.final), partsDir: path.basename(paths.partsDir), stats: "extraction-stats.json", audit: "extraction-audit.md" },
+    outputs: { final: path.basename(paths.final), partsDir: path.basename(paths.partsDir), stats: "chunk-knowledge-stats.json", audit: "chunk-knowledge-audit.md" },
   }, null, 2), "utf8");
   const auditLines = [
     `# Chunk 整体知识点提取（${stem}）`, "",
@@ -1062,14 +1066,14 @@ async function runChunkKnowledgeForChunks({ chunks, stem, saveDir, settings, doc
     "| chunk | chars | kind | 概念 | cached | 整体知识点 |", "|---|---|---|---|---|---|",
   ];
   for (const a of auditEntries) {
-    const stmt = a.status === "success" ? String(a.statement).replace(/\|/g, "/").slice(0, 120) : `✗ ${a.error || ""}`.slice(0, 120);
+    const stmt = a.status === "success" ? String(a.statement).replace(/\|/g, "/") : `✗ ${a.error || ""}`;
     auditLines.push(`| ${a.chunkIndex} | ${a.charLen} | ${a.kind || "-"} | ${a.concepts ?? "-"} | ${a.cached ? "✔" : ""} | ${stmt} |`);
   }
-  fs.writeFileSync(path.join(paths.partsDir, "extraction-audit.md"), auditLines.join("\n") + "\n", "utf8");
+  fs.writeFileSync(path.join(paths.partsDir, "chunk-knowledge-audit.md"), auditLines.join("\n") + "\n", "utf8");
 
   log(`整体知识点完成：成功 ${counts.success}/${(chunks || []).length}（失败 ${counts.failed}）· 缓存命中 ${cacheHits.n} · 耗时 ${durationSec}s`);
   log(`已写出：${path.basename(paths.final)} → ${saveDir}（过程量 → ${path.basename(paths.partsDir)}/）`);
-  return { rows: merged, paths, stats, auditEntries, manifest: JSON.parse(fs.readFileSync(path.join(paths.partsDir, "manifest.json"), "utf8")) };
+  return { rows: merged, paths, stats, auditEntries, manifest: JSON.parse(fs.readFileSync(path.join(paths.partsDir, "chunk-knowledge-manifest.json"), "utf8")) };
 }
 
 /** 文档级入口：读分块产物 → 逐块整体知识点（保存目录默认与知识清单同约定） */
@@ -1080,7 +1084,7 @@ async function runChunkKnowledgeForDocument({ chunksPath, saveDir, settings, ste
   const stem = stemOverride || path.basename(chunksPath).replace(/-chunks\.jsonl$/i, "").replace(/\.jsonl$/i, "");
   const documentTitle = titleOverride || rows[0]?.documentTitle || stem;
   const effSaveDir = saveDir || resolveKnowledgeSaveDir(path.dirname(chunksPath), stem);
-  const out = await runChunkKnowledgeForChunks({ chunks: rows, stem, saveDir: effSaveDir, settings, documentTitle, log, stop, signal, callModel, preflight, force, onProgress, pruneStale: true });
+  const out = await runChunkKnowledgeForChunks({ chunks: rows, stem, saveDir: effSaveDir, settings, documentTitle, log, stop, signal, callModel, preflight, force, onProgress, pruneStale: true, partsDir: path.dirname(chunksPath) });
   return { ...out, stem };
 }
 

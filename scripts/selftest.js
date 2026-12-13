@@ -885,12 +885,12 @@ async function knowledgeTests() {
   const runAMock = async (cfg, prompt, opts) => { runAExtracts++; covUsage(opts.tokens, opts.stage, { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }, "stop"); return COV_CLUSTERED; };
   const rA = await kpipe.runKnowledgeForChunks({ chunks: [COV_CHUNK], stem: "kn-cov", saveDir: covDir, settings: covS, documentTitle: "Selftest Book of Waves", callModel: runAMock, preflight: knPreflight, force: true });
   const covPaths = kpipe.knowledgePaths(covDir, "kn-cov");
-  const auditA = fs.readFileSync(path.join(covPaths.partsDir, "extraction-audit.md"), "utf8");
+  const auditA = fs.readFileSync(path.join(covPaths.partsDir, "knowledge-audit.md"), "utf8");
   check("管线：缺口清单重试 2 次后接受落缓存，审计表标 缺节", rA.stats.success === 1 && rA.stats.knowledgePoints === 2 && runAExtracts === 2 && auditA.includes("缺节 9.2"), { runAExtracts });
   let runBExtracts = 0;
   const runBMock = async (cfg, prompt, opts) => { runBExtracts++; covUsage(opts.tokens, opts.stage, { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }, "stop"); return COV_FULL; };
   const rB = await kpipe.runKnowledgeForChunks({ chunks: [COV_CHUNK], stem: "kn-cov", saveDir: covDir, settings: covS, documentTitle: "Selftest Book of Waves", callModel: runBMock, preflight: knPreflight });
-  const auditB = fs.readFileSync(path.join(covPaths.partsDir, "extraction-audit.md"), "utf8");
+  const auditB = fs.readFileSync(path.join(covPaths.partsDir, "knowledge-audit.md"), "utf8");
   check("管线缓存失效：缺口缓存被覆盖检查拦截（不计数命中）→ 重新提取修复缓存", rB.stats.cacheHits === 0 && runBExtracts === 1 && rB.stats.knowledgePoints === 3 && !auditB.includes("缺节"), { runBExtracts, cacheHits: rB.stats.cacheHits });
   fs.rmSync(covDir, { recursive: true, force: true });
 
@@ -1050,7 +1050,7 @@ async function knowledgeTests() {
   };
   const r1 = await kpipe.runKnowledgeForChunks({ chunks: knChunks, stem: "kn-doc", saveDir: knDir, settings: knS, documentTitle: "Selftest Book of Climate", callModel: e2eMock, preflight: knPreflight, force: true });
   const knPaths = kpipe.knowledgePaths(knDir, "kn-doc");
-  check("端到端：最终 jsonl 直接落保存目录，过程量子目录齐全", fs.existsSync(knPaths.final) && ["manifest.json", "extraction-stats.json", "extraction-audit.md", "relations.jsonl"].every((f) => fs.existsSync(path.join(knPaths.partsDir, f))));
+  check("端到端：最终 jsonl 直接落保存目录，过程量齐全（knowledge- 前缀命名，防合并目录碰撞）", fs.existsSync(knPaths.final) && ["knowledge-manifest.json", "knowledge-stats.json", "knowledge-audit.md", "relations.jsonl"].every((f) => fs.existsSync(path.join(knPaths.partsDir, f))));
   const knRows = kpipe.loadKnowledgeFile(knPaths.final);
   check("端到端：最终行含 textbook/编号（阿拉伯数字）/章节/知识点", knRows.length === 3 && knRows[0].textbook === "Selftest Book of Climate" && knRows[0].chunkIndex === 1 && knRows[0].chunkId === "chunk-001" && knRows[0].sections.chapter.includes("3.2") && knRows[0].knowledge.length === 2);
   check("端到端：失败块不中断整篇（标记 failed + 错误信息，不写缓存）", knRows[1].extractionStatus === "failed" && knRows[1].knowledge.length === 0 && /mock chunk-2 failure/.test(knRows[1].extractionError || ""));
@@ -1076,13 +1076,13 @@ async function knowledgeTests() {
   const after2rows = kpipe.loadKnowledgeFile(kpipe.knowledgePaths(partDir, "kn-part").final);
   check("合并写：逐块重跑不覆盖其他块结果（1 行 → 2 行）", after1 === 1 && after2rows.length === 2 && after2rows.every((r) => r.extractionStatus === "success"), { after1, after2: after2rows.length });
   fs.rmSync(partDir, { recursive: true, force: true });
-  const man = JSON.parse(fs.readFileSync(path.join(knPaths.partsDir, "manifest.json"), "utf8"));
+  const man = JSON.parse(fs.readFileSync(path.join(knPaths.partsDir, "knowledge-manifest.json"), "utf8"));
   check("manifest：文档身份/模型/提示词版本/计数，且不含 API Key", man.documentId === "kn-doc" && man.textbook === "Selftest Book of Climate" && man.model.modelId === "mock-model" && man.prompt.version === knowledge.KNOWLEDGE_PROMPT_VERSION && man.extraction.success === 1 && !JSON.stringify(man).includes("apiKey"));
-  const statsFile = JSON.parse(fs.readFileSync(path.join(knPaths.partsDir, "extraction-stats.json"), "utf8"));
+  const statsFile = JSON.parse(fs.readFileSync(path.join(knPaths.partsDir, "knowledge-stats.json"), "utf8"));
   check("stats：按类型/显著性/普适性/定量分桶 + token 用量", statsFile.byKnowledgeType.quantitative_relationship === 1 && statsFile.byKnowledgeType.empirical_finding === 1 && statsFile.byScientificSignificance.high === 1 && statsFile.byGeneralizability.general === 1 && statsFile.byQuantitativeStatus.formula_based === 1 && typeof statsFile.tokens.totalTokens === "number");
   const relText = fs.readFileSync(path.join(knPaths.partsDir, "relations.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
   check("relations.jsonl：关系带所属块上下文（scope=within_chunk）", relText.length === 1 && relText[0].documentId === "kn-doc" && relText[0].chunkIndex === 1 && relText[0].scope === "within_chunk" && relText[0].source === "K1");
-  const auditMd = fs.readFileSync(path.join(knPaths.partsDir, "extraction-audit.md"), "utf8");
+  const auditMd = fs.readFileSync(path.join(knPaths.partsDir, "knowledge-audit.md"), "utf8");
   check("audit：逐块记录配额/状态/token，且不含 API Key", auditMd.includes("| 1 |") && auditMd.includes("failed") && !auditMd.includes("apiKey"));
   const pointsMd = fs.readFileSync(path.join(knDir, "kn-doc-knowledge.md"), "utf8");
   check("知识点 md：按块分组、只列知识点（id/类型/评估/命题 + 合计）", pointsMd.includes("## chunk-001") && pointsMd.includes("**K1**") && pointsMd.includes("[quantitative_relationship / high / eligible]") && pointsMd.includes("合计 2 个知识点") && !pointsMd.includes("knowledge_relations"));
@@ -1176,6 +1176,7 @@ async function knowledgeTests() {
   // 两块均提取成功（各 1 次调用）；textbook 取 chunk 行携带的 documentTitle
   check("独立运行：读取既有分块产物并提取（textbook 取 documentTitle；保存目录 = chunks 目录所在目录）", rDoc.stem === "kn-doc2" && rDoc.rows[0].textbook === "Selftest Book of Climate" && rDoc.paths.final === path.join(knDir, "kn-doc2-knowledge.jsonl") && docCalls === 4 && rDoc.stats.success === 2 && rDoc.stats.failed === 0, JSON.stringify({ docCalls, failed: rDoc.stats.failed, textbook: rDoc.rows[0].textbook, final: rDoc.paths.final }));
   check("独立运行：切分产物未被改动（-chunks.jsonl 原样）", review.loadChunksFile(docPaths.chunks).length === 2);
+  check("独立运行：过程量并入 chunks 目录（partsDir = chunks.jsonl 所在目录）", rDoc.paths.partsDir === docDir && fs.existsSync(path.join(docDir, "knowledge-manifest.json")));
 
   console.log("== 知识提取：回归（默认关闭、提取失败不影响分块） ==");
   const sDefault = sanitizeSettings({});
@@ -1230,7 +1231,7 @@ async function knowledgeTests() {
   const ckR1 = await kpipe.runChunkKnowledgeForChunks({ chunks: ckChunks, stem: "ck-doc", saveDir: ckDir, settings: ckS, documentTitle: "Selftest Book of Climate", callModel: ckMock, preflight: knPreflight, force: true });
   const ckPaths = kpipe.chunkKnowledgePaths(ckDir, "ck-doc");
   const ckRows1 = kpipe.loadChunkKnowledgeFile(ckPaths.final);
-  check("整体知识点 e2e：成功/失败/跳过 + 最终 jsonl 与过程量落盘", ckR1.stats.success === 1 && ckR1.stats.failed === 1 && ckR1.stats.skipped === 1 && ckRows1.length === 3 && ["manifest.json", "extraction-stats.json", "extraction-audit.md"].every((f) => fs.existsSync(path.join(ckPaths.partsDir, f))));
+  check("整体知识点 e2e：成功/失败/跳过 + 最终 jsonl 与过程量落盘", ckR1.stats.success === 1 && ckR1.stats.failed === 1 && ckR1.stats.skipped === 1 && ckRows1.length === 3 && ["chunk-knowledge-manifest.json", "chunk-knowledge-stats.json", "chunk-knowledge-audit.md"].every((f) => fs.existsSync(path.join(ckPaths.partsDir, f))));
   check("整体知识点行契约：教材/编号/章节/整体陈述/关键概念", ckRows1[0].textbook === "Selftest Book of Climate" && ckRows1[0].chunkId === "chunk-001" && ckRows1[0].sections.chapter.includes("3.2") && ckRows1[0].holisticKnowledgePoint.startsWith("Linear wave theory") && ckRows1[0].keyConcepts.length === 3 && ckRows1[0].extractionStatus === "success");
   check("失败行标记 failed（不写缓存），跳过行无陈述", ckRows1[1].extractionStatus === "failed" && /mock chunk-2 fail/.test(ckRows1[1].extractionError || "") && ckRows1[2].extractionStatus === "skipped" && ckRows1[2].holisticKnowledgePoint === "");
   // 缓存：成功块命中（0 次调用）；失败块重试修复后合并写保留其他行
