@@ -347,7 +347,48 @@ Do not transform correlation into causation.
 
 A relationship may be described across multiple sentences if the text explicitly establishes the connection.
 
-## E. Extraction Quota
+## E. Mathematical Knowledge Targets
+
+Scientific textbooks often carry mathematical content that is central to their scientific message but does not need to become separate focus-level knowledge points. Preserve this content as mathematical knowledge targets.
+
+For each chunk, additionally identify "math_targets": mathematical learning objectives supported by the source, including:
+
+- Important governing equations and mathematical formulations.
+- Quantitative relationships between scientific variables.
+- Physical meanings of equation terms.
+- Important equation derivations and the logical steps connecting them.
+- Assumptions and approximations used in mathematical derivations.
+- Applicability conditions and limitations of models or equations.
+- Simplified equations, limiting cases, and scaling relationships.
+- Scientifically meaningful empirical or parameterized relationships.
+
+Organize targets by their scientific meaning, not mechanically one per equation:
+
+- Multiple algebraic expressions of the same mathematical relationship remain ONE target.
+- An equation defining a physical balance and a separate scaling relationship derived from it may be distinct targets.
+- Do not create targets for passing symbols, arithmetic rearrangements, or equations the chunk merely mentions without scientific development.
+
+Each target must contain:
+
+- "id": sequential M1, M2, ... within the chunk.
+- "type": one of governing_equation, quantitative_relationship, derivation, assumption_set, applicability, limiting_case, empirical_relation, scaling_relation, other_mathematical.
+- "statement": a complete statement of what this mathematical knowledge expresses, establishes, or assumes.
+- "equations": the exact formulas as they appear in the chunk, verbatim, including $ / $$ delimiters and any internal LaTeX. Copy them character-for-character.
+- "variables": [{"symbol": "u", "meaning": "horizontal velocity"}] for the variables central to the target. Meanings must come from the chunk (or standard notation the chunk uses).
+- "assumptions": assumptions or approximations the source states for this target (short faithful statements or exact quotations).
+- "derivation_steps": the key logical/mathematical steps by which the source obtains the result, each grounded in the source. Include only when the source actually derives something.
+- "applicability": the conditions under which the target holds, grounded in the source. Empty string when the source does not discuss it.
+- "linked_points": IDs (K1, ...) of the focus-level knowledge points this target belongs to, when applicable.
+- "source_evidence": one or two exact quotations from the chunk that carry this mathematical content.
+
+Strict grounding rules for math targets:
+
+- Every "equations" item must be copied verbatim from the chunk. Never re-typeset, translate, or reconstruct an equation from memory.
+- Never invent variables, values, assumptions, or applicability limits not present in the source.
+- If the chunk's mathematical content is only decorative or incidental, return an empty "math_targets" array.
+- Equations already quoted inside a knowledge point's source_evidence may still be organized into a target when they carry mathematical learning value.
+
+## F. Extraction Quota
 
 The value {{number}} is a LOOSE SCALE REFERENCE for the expected number of MAJOR SCIENTIFIC FOCUSES in a chunk of this size, supplied by the backend. It is not a target, not a minimum, and not a question-generation quota.
 
@@ -360,7 +401,7 @@ You must NOT:
 
 Scientific coverage and focus-level granularity take priority over the count. If the chunk contains fewer major focuses than the reference, return fewer. If it contains more genuinely distinct major focuses, retain them rather than omitting or merging them simply to approach the reference.
 
-## F. Output Format
+## G. Output Format
 
 Return valid JSON only, without Markdown fences. Use exactly this structure:
 
@@ -394,10 +435,24 @@ Return valid JSON only, without Markdown fences. Use exactly this structure:
       "relationship": "The source explicitly establishes this scientific relationship.",
       "evidence": ["Exact supporting quotation from the original chunk."]
     }
+  ],
+  "math_targets": [
+    {
+      "id": "M1",
+      "type": "governing_equation",
+      "statement": "A complete statement of what this mathematical knowledge expresses.",
+      "equations": ["$$exact formula from the chunk$$"],
+      "variables": [{"symbol": "u", "meaning": "horizontal velocity"}],
+      "assumptions": ["Exact quotation or faithful statement from the source."],
+      "derivation_steps": ["Key step grounded in the source."],
+      "applicability": "Conditions under which it holds, from the source.",
+      "linked_points": ["K2"],
+      "source_evidence": ["Exact supporting quotation from the original chunk."]
+    }
   ]
 }
 
-## G. Output Validation
+## H. Output Validation
 
 - Knowledge-point IDs must be unique.
 - Use sequential IDs: K1, K2, K3, ...
@@ -415,7 +470,20 @@ Return valid JSON only, without Markdown fences. Use exactly this structure:
 `;
 
 /** 提示词架构版本：提示词字段语义/结构变化时递增（与内容哈希一起构成缓存与审计标识） */
-const KNOWLEDGE_PROMPT_VERSION = "knowledge-analysis-v4.1";
+const KNOWLEDGE_PROMPT_VERSION = "knowledge-analysis-v5";
+
+/** 数学知识目标类型（math_targets.type 白名单） */
+const MATH_TARGET_TYPES = new Set([
+  "governing_equation",
+  "quantitative_relationship",
+  "derivation",
+  "assumption_set",
+  "applicability",
+  "limiting_case",
+  "empirical_relation",
+  "scaling_relation",
+  "other_mathematical",
+]);
 
 // ---------------------------------------------------------------------------
 // 个体可问性评估（Stage 2，忠实迁移自 chunks-q-factual INDIVIDUAL_ASSESSMENT_PROMPT_EN）：
@@ -927,7 +995,7 @@ function applyAtomicityDecisions(inventory, reviews, { log = () => {} } = {}) {
 
   log(`  审计应用：rewrite ${applied.rewritten} · split ${applied.splitParents}→${applied.newChildren} 子点 · merge ${applied.mergedMembers} 点并入幸存点 · needs_review ${applied.needsReview} · 关系重定向 ${applied.relationsRemapped}`);
   return {
-    inventory: { overview: inventory.overview, points, relations: outRelations, dropped: [...(inventory.dropped || [])] },
+    inventory: { overview: inventory.overview, points, relations: outRelations, mathTargets: inventory.mathTargets || [], dropped: [...(inventory.dropped || [])] },
     applied,
   };
 }
@@ -1163,6 +1231,7 @@ function normalizeInventory(parsed, { log = () => {}, text = "" } = {}) {
     throw new Error("Stage 1 输出缺少 knowledge_inventory 数组");
   }
   const dropped = [];
+  const sourceText = String(text || "").replace(/\s+/g, " ").trim(); // 函数级：math_targets 段复用
   const seen = new Set();
   const points = [];
   for (const p of rawPoints) {
@@ -1188,7 +1257,6 @@ function normalizeInventory(parsed, { log = () => {}, text = "" } = {}) {
     if (!SIGNIFICANCE_VALUES.has(sig)) dropped.push(`${id}: scientific_significance 无效（${sig || "空"}）`);
     if (!GENERALIZABILITY_VALUES.has(gen)) dropped.push(`${id}: generalizability 无效（${gen || "空"}）`);
     if (!QUANTITATIVE_STATUS_VALUES.has(qs)) dropped.push(`${id}: quantitative_status 无效（${qs || "空"}）`);
-    const sourceText = String(text || "").replace(/\s+/g, " ").trim();
     const evidence = (Array.isArray(p.source_evidence) ? p.source_evidence : [])
       .map((x) => String(x || "").trim())
       .filter(Boolean)
@@ -1243,6 +1311,61 @@ function normalizeInventory(parsed, { log = () => {}, text = "" } = {}) {
     });
   }
 
+  // 数学知识目标（math_targets）：逐字校验 equations / source_evidence（防幻觉公式），
+  // linked_points 只保留已存在的 KP id；无任何逐字锚点的目标整体丢弃并记录。
+  const mathTargets = [];
+  const mathSeen = new Set();
+  for (const m of Array.isArray(parsed.math_targets) ? parsed.math_targets : []) {
+    if (!m || typeof m !== "object") continue;
+    const id = String(m.id || "").trim();
+    const statement = String(m.statement || "").trim();
+    if (!id || !statement) {
+      dropped.push(`math_target: 缺 id/statement（${id || "无 id"}）`);
+      continue;
+    }
+    if (mathSeen.has(id)) {
+      dropped.push(`math_target: 重复 id ${id}`);
+      continue;
+    }
+    const type = String(m.type || "").trim().toLowerCase();
+    const eqAll = Array.isArray(m.equations) ? m.equations : [];
+    const equations = eqAll
+      .map((x) => String(x || "").trim())
+      .filter(Boolean)
+      .filter((x) => !sourceText || sourceText.includes(x.replace(/\s+/g, " ").trim()));
+    if (sourceText && eqAll.length && equations.length !== eqAll.length) {
+      dropped.push(`${id}: 部分 equations 未逐字匹配原文（仅保留匹配项）`);
+    }
+    const evAll = Array.isArray(m.source_evidence) ? m.source_evidence : [];
+    const mEvidence = evAll
+      .map((x) => String(x || "").trim())
+      .filter(Boolean)
+      .filter((x) => !sourceText || sourceText.includes(x.replace(/\s+/g, " ").trim()));
+    if (sourceText && evAll.length && mEvidence.length !== evAll.length) {
+      dropped.push(`${id}: 部分 source_evidence 未逐字匹配原文（仅保留匹配项）`);
+    }
+    if (!equations.length && !mEvidence.length) {
+      dropped.push(`math_target ${id}: 无任何逐字锚点（公式与证据均缺失或失配），丢弃`);
+      continue;
+    }
+    mathSeen.add(id);
+    mathTargets.push({
+      id,
+      type: MATH_TARGET_TYPES.has(type) ? type : "other_mathematical",
+      statement,
+      equations,
+      variables: (Array.isArray(m.variables) ? m.variables : [])
+        .map((v) => (v && typeof v === "object" ? { symbol: String(v.symbol || "").trim(), meaning: String(v.meaning || "").trim() } : null))
+        .filter((v) => v && v.symbol)
+        .slice(0, 16),
+      assumptions: (Array.isArray(m.assumptions) ? m.assumptions : []).map((x) => String(x || "").trim()).filter(Boolean).slice(0, 10),
+      derivationSteps: (Array.isArray(m.derivation_steps) ? m.derivation_steps : []).map((x) => String(x || "").trim()).filter(Boolean).slice(0, 12),
+      applicability: String(m.applicability || "").trim(),
+      linkedPoints: (Array.isArray(m.linked_points) ? m.linked_points : []).map((x) => String(x || "").trim()).filter((x) => seen.has(x)).slice(0, 8),
+      sourceEvidence: mEvidence,
+    });
+  }
+
   const ov = parsed.chunk_overview && typeof parsed.chunk_overview === "object" ? parsed.chunk_overview : {};
   const overview = {
     mainPurpose: String(ov.main_purpose || "").trim(),
@@ -1251,7 +1374,7 @@ function normalizeInventory(parsed, { log = () => {}, text = "" } = {}) {
   };
 
   for (const d of dropped) log(`  知识清单剔除：${d}`);
-  return { overview, points, relations, dropped };
+  return { overview, points, relations, mathTargets, dropped };
 }
 
 // ---------------------------------------------------------------------------
@@ -1334,6 +1457,7 @@ async function extractKnowledgeForChunk({ chunk, settings, model, callModel = ch
 module.exports = {
   KNOWLEDGE_ANALYSIS_PROMPT_EN,
   KNOWLEDGE_PROMPT_VERSION,
+  MATH_TARGET_TYPES,
   INDIVIDUAL_ASSESSMENT_PROMPT_EN,
   INDIVIDUAL_ASSESSMENT_PROMPT_VERSION,
   ATOMICITY_AUDIT_PROMPT_EN,

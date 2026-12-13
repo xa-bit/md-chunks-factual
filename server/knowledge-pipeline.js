@@ -213,6 +213,7 @@ function buildKnowledgeRow({ chunk, stem, documentTitle, quota, result, status, 
   if (status === "success") {
     row.chunkOverview = result.inventory.overview;
     row.knowledge = result.inventory.points;
+    row.mathTargets = Array.isArray(result.inventory.mathTargets) ? result.inventory.mathTargets : [];
     row.relations = result.inventory.relations.map((r) => ({ ...r, scope: "within_chunk" }));
     row.extractionStatus = "success";
     row.cached = !!cached;
@@ -255,6 +256,35 @@ function mergeTokenStats(statsList) {
   return total;
 }
 
+/**
+ * 数学覆盖审计（确定性，零 LLM）：检测块内 $$ 公式块与行内公式，
+ * 检查每个公式是否被 math_targets.equations 或任一知识点的 sourceEvidence 覆盖。
+ * 只识别遗漏，不自动生成补充——输出供人工/下游审查。
+ */
+function mathCoverageOfChunk(chunk, row) {
+  const content = String((chunk && chunk.content) || "");
+  const norm = (s) => String(s || "").replace(/\s+/g, " ").trim();
+  const formulas = new Set();
+  for (const m of content.matchAll(/\$\$[\s\S]+?\$\$/g)) formulas.add(norm(m[0]));
+  for (const m of content.matchAll(/(^|[^$])\$([^$\n]{2,})\$(?![0-9$])/g)) formulas.add("$" + norm(m[2]) + "$");
+  const coveredBy = [];
+  for (const mt of Array.isArray(row && row.mathTargets) ? row.mathTargets : []) {
+    for (const eq of mt.equations || []) coveredBy.push(norm(eq));
+  }
+  for (const k of (row && row.knowledge) || []) {
+    for (const e of k.sourceEvidence || []) coveredBy.push(norm(e));
+  }
+  const uncovered = [];
+  let covered = 0;
+  for (const f of formulas) {
+    const core = f.replace(/^\$+|\$+$/g, "").trim();
+    const hit = core.length > 0 && coveredBy.some((c) => c.includes(core));
+    if (hit) covered++;
+    else uncovered.push(f.length > 60 ? f.slice(0, 57) + "…" : f);
+  }
+  return { formulasDetected: formulas.size, covered, uncovered };
+}
+
 function buildStats({ rows, auditEntries, quotaN, cacheHits, durationSec }) {
   const points = rows.flatMap((r) => r.knowledge || []);
   const assessed = points.filter((p) => p.individualAssessment);
@@ -280,6 +310,11 @@ function buildStats({ rows, auditEntries, quotaN, cacheHits, durationSec }) {
     cacheHits,
     // 低产块：点数低于 underDeliveryThreshold 且重试后仍不足（审计 delivery 列以 "under" 开头）
     underDelivered: auditEntries.filter((a) => typeof a.delivery === "string" && a.delivery.startsWith("under")).length,
+    mathTargets: rows.reduce((n, r) => n + (Array.isArray(r.mathTargets) ? r.mathTargets.length : 0), 0),
+    mathTargetsByType: rows.reduce((acc, r) => {
+      for (const m of Array.isArray(r.mathTargets) ? r.mathTargets : []) acc[m.type] = (acc[m.type] || 0) + 1;
+      return acc;
+    }, {}),
     quota: { mode: "character-to-knowledge-point", knowledgePointLength: quotaN, note: "配额只引导知识提取（软引导，非输出上限）" },
     durationSec,
   };
@@ -310,6 +345,20 @@ function buildKnowledgePointsMarkdown({ stem, documentTitle, rows }) {
       lines.push(`- **${p.id}** [${p.knowledgeType} / ${p.scientificSignificance}${disp}] ${prop}`);
     }
     lines.push("");
+    const mts = Array.isArray(r.mathTargets) ? r.mathTargets : [];
+    if (mts.length) {
+      lines.push(`**数学知识目标（${mts.length}）**`);
+      lines.push("");
+      for (const m of mts) {
+        lines.push(`- **${m.id}** [${m.type}] ${String(m.statement || "").replace(/\s+/g, " ").trim()}`);
+        for (const eq of m.equations || []) lines.push(`  - 公式：${eq}`);
+        if ((m.assumptions || []).length) lines.push(`  - 假设：${m.assumptions.join("；")}`);
+        if ((m.derivationSteps || []).length) lines.push(`  - 推导：${m.derivationSteps.join(" → ")}`);
+        if (m.applicability) lines.push(`  - 适用：${m.applicability}`);
+        if ((m.linkedPoints || []).length) lines.push(`  - 关联知识点：${m.linkedPoints.join("、")}`);
+      }
+      lines.push("");
+    }
   }
   lines.push(`合计 ${total} 个知识点（${chunksWithPoints} 块）。`);
   lines.push("");
@@ -348,7 +397,26 @@ function buildAuditMarkdown({ stem, modelId, promptVersion, promptHashStr, quota
     lines.push("| " + cells.join(" | ") + " |");
   }
   lines.push("");
-  return lines.join("\n");
+// 数学覆盖审计（math_targets / 知识点证据 vs 块内公式）：识别遗漏，不自动补充
+  if (stats && stats.mathCoverage && stats.mathCoverage.formulasDetected) {
+    const mc = stats.mathCoverage;
+    lines.push("");
+    lines.push(`## 数学覆盖审计（公式检测 ${mc.formulasDetected} · 已覆盖 ${mc.covered} · 未覆盖 ${mc.uncovered} · 数学目标 ${stats.mathTargets || 0} 个）`);
+    lines.push("");
+    if (!mc.perChunk.length) {
+      lines.push("全部检测到的公式均已被 math_targets 或知识点证据覆盖。");
+    } else {
+      lines.push("未覆盖 = 块内公式未出现在任何 math_targets.equations 或知识点 sourceEvidence 中（可能为装饰性/中间公式，也可能为真实遗漏，供人工判断）：");
+      lines.push("");
+      for (const p of mc.perChunk) {
+        lines.push(`- chunk ${p.chunkIndex}：检测 ${p.formulasDetected} · 未覆盖 ${p.uncovered}`);
+        for (const f of p.uncovered.slice(0, 6)) lines.push(`    - ${f}`);
+        if (p.uncovered.length > 6) lines.push(`    - …等 ${p.uncovered.length - 6} 项`);
+      }
+    }
+    lines.push("");
+  }
+    return lines.join("\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -836,7 +904,22 @@ async function runKnowledgeForChunks({ chunks, stem, saveDir, settings, document
   //（旧计数器只反映 tryCache 瞬间，遇 force/关缓存等路径会与落盘行脱节）
   const thisRunCacheHits = rows.filter((r) => r.cached === true).length;
   const stats = buildStats({ rows: merged, auditEntries, quotaN: ctx.cfg.knowledgePointLength, cacheHits: thisRunCacheHits, durationSec });
-  stats.atomicity = ctx.cfg.atomicityAudit ? { ...atomStats } : { off: true }; // Stage 1B 汇总（audited/splits/newChildren/rewrites/merges/needsReview/notAudited/failed）
+  stats.atomicity = ctx.cfg.atomicityAudit ? { ...atomStats } : { off: true }; // Stage 1B 汇总
+  // 数学覆盖审计：块内公式 vs math_targets / 知识点证据（识别遗漏，不自动补充）
+  {
+    const byIndex = new Map((chunks || []).map((c) => [c.index, c]));
+    const perChunk = [];
+    let detected = 0, coveredN = 0;
+    for (const row of merged) {
+      const c = byIndex.get(row.chunkIndex);
+      if (!c) continue;
+      const mc = mathCoverageOfChunk(c, row);
+      detected += mc.formulasDetected; coveredN += mc.covered;
+      if (mc.formulasDetected) perChunk.push({ chunkIndex: row.chunkIndex, ...mc });
+    }
+    stats.mathCoverage = { formulasDetected: detected, covered: coveredN, uncovered: detected - coveredN, perChunk: perChunk.filter((x) => x.uncovered > 0) };
+  }
+  // Stage 1B 汇总口径：audited/splits/newChildren/rewrites/merges/needsReview/notAudited/failed
   const relationsRows = merged.flatMap((r) =>
     (r.relations || []).map((rel) => ({
       documentId: r.documentId,
@@ -1207,4 +1290,5 @@ module.exports = {
   runChunkKnowledgeForDocument,
   buildStats,
   buildKnowledgePointsMarkdown,
+  mathCoverageOfChunk,
 };
