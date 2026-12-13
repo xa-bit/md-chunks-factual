@@ -39,6 +39,9 @@ const DEFAULT_SETTINGS = {
     promptReserveTokens: 1200, // 提示词模板 + 对话格式开销（chunks-q 生成模板实测 ~800 tok）
     outputReserveTokens: 4096, // 预留生成（问题 JSON）输出 = 模型"思考总结"空间
     charsPerToken: 3.5, // 英文文献约 3.5-4 字符/token；中文约 1.6
+    // 中英字符比例（CJK:Latin）：中文信息密度高，同样 token 预算下中文教材块的字符数应按此比例缩小。
+    // 2 = 中文块最大字符数取英文值的 1/2（中文 ≈1.75 字/token vs 英文 3.5 字符/token 的经验换算）。
+    cjkToLatinCharRatio: 2,
     questionGenLength: 2000, // 每 N 字符生成 1 个问题（与 chunks-q 的 questionGenerationLength 对齐）
     // 推导上下文（引用回溯前提包；appendToChunk 归 chunks-q 的问题侧设置）
     derivationContext: {
@@ -107,16 +110,22 @@ function recommendedSplitLengths(taskConfig) {
   const promptReserve = Math.max(0, Number(t.promptReserveTokens) || 0);
   const outputReserve = Math.max(0, Number(t.outputReserveTokens) || 0);
   const cpt = Math.min(6, Math.max(0.5, Number(t.charsPerToken) || 3.5));
+  const cjkRatio = Math.min(10, Math.max(1, Number(t.cjkToLatinCharRatio) || 1)); // 1 = 不缩小（纯英文行为）
   const genLength = Math.max(200, Number(t.questionGenLength) || 2000);
   const premiseChars = Math.max(0, Number(t.derivationContext?.maxPremiseChars) || 0) + 300;
   const maxCharsByInput = Math.max(512, Math.round((context - promptReserve - outputReserve) * cpt - premiseChars));
   const outputBudget = Math.min(outputReserve, 8192); // chunks-q 单次调用输出硬顶（callMaxTokens）
   const maxCharsByOutput = outputBudget > 500 ? Math.round(((outputBudget - 500) * genLength) / 140) : maxCharsByInput;
   const maxChars = Math.min(maxCharsByInput, maxCharsByOutput);
+  const maxCharsCjk = Math.max(512, Math.round(maxChars / cjkRatio)); // 中文教材上限：英文值 ÷ 比例
   const minChars = Math.min(4000, Math.max(800, Math.round(maxChars / 16)));
+  const minCharsCjk = Math.min(4000, Math.max(800, Math.round(maxCharsCjk / 16)));
   return {
     maxChars,
     minChars,
+    maxCharsCjk,
+    minCharsCjk,
+    cjkToLatinCharRatio: cjkRatio,
     usableTokens: context - promptReserve - outputReserve,
     maxQuestions: Math.max(1, Math.ceil(maxChars / genLength)),
     limitedBy: maxCharsByOutput < maxCharsByInput ? "output-reserve（生成问题输出预留）" : "input-context（输入上下文）",

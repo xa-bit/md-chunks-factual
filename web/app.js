@@ -410,6 +410,7 @@ function applySettings(s) {
   $("set-chunklimit").value = s.chunkLimit ?? 0;
   $("set-minlen").value = s.taskConfig?.textSplitMinLength ?? 1500;
   $("set-maxlen").value = s.taskConfig?.textSplitMaxLength ?? 2500;
+  $("set-cjk-ratio").value = s.taskConfig?.cjkToLatinCharRatio ?? 1;
   $("set-ctx").value = s.taskConfig?.contextTokens ?? 65536;
   $("set-outreserve").value = s.taskConfig?.outputReserveTokens ?? 4096;
   $("set-qgl").value = s.taskConfig?.questionGenLength ?? 2000;
